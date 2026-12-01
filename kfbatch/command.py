@@ -122,14 +122,6 @@ def decode_scheduler_output(data):
     return _decode_scheduler_bytes(data, _scheduler_output_encodings())
 
 
-def _decode_scheduler_lines(binary_lines):
-    encodings = _scheduler_output_encodings()
-    if len(encodings) == 1:
-        encoding = encodings[0]
-        return [line.decode(encoding, errors="replace").rstrip("\r\n") for line in binary_lines]
-    return [_decode_scheduler_bytes(line, encodings).rstrip("\r\n") for line in binary_lines]
-
-
 def _decode_bounded_lines(data, command_name):
     # LF is the usual scheduler format. Stream it to avoid retaining a second
     # full list of binary lines; preserve splitlines' CR/CRLF handling otherwise.
@@ -260,8 +252,6 @@ def _read_example_file(example_file, command_name):
                     output_limited=True,
                 )
             data = handle.read(MAX_STDOUT_BYTES + 1)
-    except KFBatchCommandError:
-        raise
     except OSError as error:
         summary = (
             f"Failed to read example file for {_safe_label(command_name)}: {_safe_label(path)}"

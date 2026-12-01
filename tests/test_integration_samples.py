@@ -8,6 +8,8 @@ import pandas
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLI_PATH = REPO_ROOT / "kfbatch" / "kfbatch"
 SLURM_OPTIONAL_FIXTURE_ARGS = [
+    "--stat_command",
+    "squeue",
     "--current_user",
     "current_user",
     "--slurm_share_example_file",
@@ -40,8 +42,6 @@ def test_slurm_cli_writes_valid_tsv(tmp_path):
         [
             "--example_file",
             "tests/fixtures/slurm/squeue_full.txt",
-            "--stat_command",
-            "squeue",
             "--slurm_node_example_file",
             "tests/fixtures/slurm/nodes.txt",
             "--slurm_partition_example_file",
@@ -70,8 +70,6 @@ def test_slurm_cli_truncated_squeue_reports_estimated_note():
         [
             "--example_file",
             "tests/fixtures/slurm/squeue_legacy.txt",
-            "--stat_command",
-            "squeue",
             "--slurm_node_example_file",
             "tests/fixtures/slurm/nodes.txt",
             "--slurm_partition_example_file",
@@ -91,16 +89,12 @@ def test_slurm_cli_reports_fairshare_ranks_from_fixture():
         [
             "--example_file",
             "tests/fixtures/slurm/squeue_fairshare.txt",
-            "--stat_command",
-            "squeue",
             "--slurm_node_example_file",
             "tests/fixtures/slurm/nodes.txt",
             "--slurm_partition_example_file",
             "tests/fixtures/slurm/partitions.txt",
             "--slurm_reservation_example_file",
             "tests/fixtures/slurm/reservations.txt",
-            "--slurm_share_example_file",
-            "tests/fixtures/slurm/sshare.txt",
             *SLURM_OPTIONAL_FIXTURE_ARGS,
         ],
         extra_env={"USER": "current_user", "LOGNAME": "current_user"},
@@ -123,12 +117,7 @@ def test_batch_subcommand_reports_slurm_group_jobs_by_user():
             "tests/fixtures/slurm/partitions.txt",
             "--slurm_reservation_example_file",
             "tests/fixtures/slurm/reservations.txt",
-            "--slurm_share_example_file",
-            "tests/fixtures/slurm/sshare.txt",
-            "--slurm_prio_example_file",
-            "tests/fixtures/slurm/sprio.txt",
-            "--current_user",
-            "current_user",
+            *SLURM_OPTIONAL_FIXTURE_ARGS,
             "--scope",
             "group",
             "--by-user",
@@ -162,7 +151,8 @@ def test_batch_subcommand_reports_uge_group_jobs_by_user():
         ]
     )
     assert out.returncode == 0
-    assert "group[group_a]:R/Q/F=4/200/0" in out.stdout
+    assert "group[group_a]:R/Q/F=8/?/?" in out.stdout
+    assert "Observed users in qfree" in out.stdout
     assert "user_a:R/Q/F=4/0/0" in out.stdout
     assert "user_b:R/Q/F=0/200/0" in out.stdout
     assert "user_c:R/Q/F=" not in out.stdout
@@ -360,3 +350,37 @@ def test_slurm_cli_suppresses_partition_for_unmatched_active_reservation(tmp_pat
     assert out.returncode == 0
     assert "resource ceilings are suppressed" in out.stdout
     assert "epyc   0/2/2" in out.stdout
+
+
+def test_output_names_that_alias_after_creation_preserve_job_tsv(tmp_path, monkeypatch):
+    from kfbatch import stat
+    from kfbatch.cli import main
+
+    nodes, jobs = tmp_path / "Nodes.tsv", tmp_path / "jobs.tsv"
+    write = stat._atomic_write_tsv
+
+    def write_and_link(frame, path, label):
+        write(frame, path, label)
+        if label == "job TSV":
+            nodes.symlink_to(jobs)
+
+    monkeypatch.setattr(stat, "_atomic_write_tsv", write_and_link)
+    result = main(
+        [
+            *SLURM_OPTIONAL_FIXTURE_ARGS,
+            "--example_file",
+            "tests/fixtures/slurm/squeue_full.txt",
+            "--slurm_node_example_file",
+            "tests/fixtures/slurm/nodes.txt",
+            "--slurm_partition_example_file",
+            "tests/fixtures/slurm/partitions.txt",
+            "--slurm_reservation_example_file",
+            "tests/fixtures/slurm/reservations.txt",
+            "--out_nodes",
+            str(nodes),
+            "--out_jobs",
+            str(jobs),
+        ]
+    )
+    assert result == 2
+    assert pandas.read_csv(jobs, sep="\t")["job_id"].tolist() == ["2001", "2002_[1-4]", "2003"]

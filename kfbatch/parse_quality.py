@@ -17,16 +17,18 @@ class ParseQuality:
 
 
 def attach_parse_quality(frame, *, candidate_rows, missing_fields=(), scope="observed"):
-    quality = ParseQuality(
-        candidate_rows=candidate_rows,
-        recognized_rows=len(frame),
-        rejected_rows=max(candidate_rows - len(frame), 0),
-        missing_fields=tuple(missing_fields),
-        scope=scope,
+    quality = asdict(
+        ParseQuality(
+            candidate_rows=candidate_rows,
+            recognized_rows=len(frame),
+            rejected_rows=max(candidate_rows - len(frame), 0),
+            missing_fields=tuple(missing_fields),
+            scope=scope,
+        )
     )
     # Keep legacy attributes and a serializable, provider-independent description.
-    frame.attrs.update(asdict(quality))
-    frame.attrs["parse_quality"] = asdict(quality)
+    frame.attrs.update(quality)
+    frame.attrs["parse_quality"] = quality
     return frame
 
 

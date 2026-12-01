@@ -1,3 +1,4 @@
+import math
 import os
 import pathlib
 import re
@@ -9,6 +10,8 @@ from typing import Any
 
 import pandas
 
+from kfbatch.batch_scope import aggregate_jobs, print_group_job_summary
+from kfbatch.cli import MAX_NITER as MAX_QSTAT_SNAPSHOTS
 from kfbatch.command import (
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
     get_command_stdout_lines,
@@ -20,7 +23,7 @@ from kfbatch.job_states import (
     SLURM_RUNNING_STATES,
     SLURM_STATE_NAME_TO_CODE as SLURM_STATE_NAME_TO_CODE,
     _normalize_slurm_job_state,
-    _normalize_uge_job_state,
+    _normalize_uge_job_state as _normalize_uge_job_state,
 )
 from kfbatch.memory import (
     grid_engine_memory_series_to_gib,
@@ -42,6 +45,7 @@ from kfbatch.render import (
     _format_slurm_compact_node as _format_slurm_compact_node,
     _format_slurm_compact_time_limit as _format_slurm_compact_time_limit,
     _slurm_time_to_minutes as _slurm_time_to_minutes,
+    _visible_slurm_partitions,
     print_slurm_compact_summary as print_slurm_compact_summary,
     print_uge_compact_summary as print_uge_compact_summary,
 )
@@ -103,7 +107,6 @@ SLURM_KNOWN_JOB_STATES = (
     SLURM_RUNNING_STATES | SLURM_PENDING_STATES | SLURM_ERROR_STATES | {"CD", "RS", "SI", "SO", "S"}
 )
 SLURM_SQUEUE_PARSE_FIELDS = "%i\t%P\t%j\t%u\t%a\t%t\t%M\t%D\t%C\t%m\t%l\t%R"
-MAX_QSTAT_SNAPSHOTS = 100
 MAX_QSTAT_SAMPLING_SECONDS = 300.0
 
 
@@ -147,10 +150,7 @@ def _iter_scontrol_named_blocks(lines, anchor_key):
             yield current
             current = [line]
             continue
-        if not current:
-            current = [line]
-        else:
-            current.append(line)
+        current.append(line)
     if current:
         yield current
 
@@ -162,17 +162,18 @@ def _count_core_id_expression(core_ids):
     total = 0
     for token in txt.split(","):
         token = token.strip()
-        if token == "":
-            continue
         m = re.match(r"^([0-9]+)-([0-9]+)$", token)
         if m is not None:
             start = int(m.group(1))
             end = int(m.group(2))
-            if end >= start:
-                total += (end - start) + 1
+            if end < start:
+                return 0
+            total += (end - start) + 1
             continue
         if re.match(r"^[0-9]+$", token):
             total += 1
+        else:
+            return 0
     return total
 
 
@@ -222,7 +223,7 @@ def _hostlist_values(expression, budget):
         if interval is None:
             values.append(item)
         else:
-            values.extend(f"{number:0{width}d}" for number in range(start, end + 1))
+            values.extend(f"{number:0{len(first)}d}" for number in range(start, end + 1))
     return values
 
 
@@ -362,10 +363,9 @@ def _reservation_resource_defaults(header_params):
             _safe_int(_extract_tres_resource_value(tres, "cpu"), default=0),
             0,
         )
-    reserved_mem_mb = max(
-        _memory_text_to_mb(_extract_tres_resource_value(tres, "mem")),
-        0,
-    )
+    memory_token = _extract_tres_resource_value(tres, "mem")
+    memory = memory_text_to_mib(memory_token, default_unit="M")
+    reserved_mem_mb = math.ceil(memory) if pandas.notna(memory) else None
     return node_count, reserved_cores, reserved_mem_mb
 
 
@@ -399,9 +399,9 @@ def _explicit_reservation_rows(block, context):
         if reserved_cores <= 0:
             rejected_nodes.append(node_name)
             continue
-        reserved_mem_mb = 0
-        if context["default_reserved_mem_mb"] > 0 and context["node_count"] > 0:
-            reserved_mem_mb = int(round(context["default_reserved_mem_mb"] / context["node_count"]))
+        reserved_mem_mb = context["default_reserved_mem_mb"]
+        if context["node_count"] != 1 and reserved_mem_mb != 0:
+            reserved_mem_mb = None
         rows.append(
             _reservation_row(
                 context,
@@ -432,12 +432,11 @@ def _reservation_has_no_compute_resources(header_params):
         and _strict_nonnegative_int(header_params.get("NodeCnt", "")) == 0
         and node_count == 0
         and cores == 0
-        and memory == 0
+        and memory in (None, 0)
     )
 
 
-def _parse_reservation_block(block, current_user, current_accounts, current_groups):
-    header_params = _reservation_header_params(block)
+def _parse_reservation_block(block, header_params, current_user, current_accounts, current_groups):
     reservation_name = header_params.get("ReservationName", "").strip()
     state = header_params.get("State", "").strip().upper()
     if state == "":
@@ -475,6 +474,8 @@ def _parse_reservation_block(block, current_user, current_accounts, current_grou
                 ",".join(rejected_nodes),
             )
             return rows, warning
+        if node_count > 0 and len({row["node_name"] for row in rows}) != node_count:
+            return rows, f"active reservation {reservation_name} has incomplete node details"
         return rows, None
     try:
         rows = _hostlist_reservation_rows(header_params, context)
@@ -504,6 +505,7 @@ def get_scontrol_reservation_df(
         header_params = _reservation_header_params(block)
         block_rows, warning = _parse_reservation_block(
             block,
+            header_params,
             current_user,
             current_accounts,
             current_groups,
@@ -511,11 +513,8 @@ def get_scontrol_reservation_df(
         rows.extend(block_rows)
         if warning is not None:
             warnings.append(warning)
-            if str(header_params.get("State", "")).strip().upper() in {"", "ACTIVE"}:
-                partition_name = str(header_params.get("PartitionName", "")).strip()
-                if partition_name in {"(null)", "N/A"}:
-                    partition_name = ""
-                unresolved_partitions.add(partition_name)
+            partition_name = header_params.get("PartitionName", "")
+            unresolved_partitions.add("" if partition_name in {"(null)", "N/A"} else partition_name)
     frame = pandas.DataFrame(rows, columns=SLURM_RESERVATION_COLUMNS)
     frame.attrs["warnings"] = warnings
     frame.attrs["unresolved_partitions"] = sorted(unresolved_partitions)
@@ -586,7 +585,7 @@ def _reservation_cpu_counts(reservation_rows, node_metadata):
     reservation_rows.loc[whole_node, "reserved_cores_effective"] = (
         reservation_rows.loc[whole_node, "ncore_total"].fillna(0).astype(int)
     )
-    return whole_node, reservation_rows.loc[unknown, "node_name"].unique().tolist()
+    return reservation_rows.loc[unknown, "node_name"].unique().tolist()
 
 
 def apply_slurm_reservations(df_node, df_reservation):
@@ -635,57 +634,30 @@ def apply_slurm_reservations(df_node, df_reservation):
         .drop_duplicates(subset=["node_name"])
         .copy()
     )
-    node_shape["node_total_mem_mb"] = node_shape["hl:mem_total"].map(_memory_text_to_mb)
-    node_shape["ncore_total"] = (
-        pandas.to_numeric(node_shape["ncore_total"], errors="coerce").fillna(0).astype(int)
-    )
     reservation_rows = reservation_rows.merge(node_shape, how="left", on="node_name")
-    whole_node, unknown_topology = _reservation_cpu_counts(reservation_rows, df_node.attrs)
-    reserved_mem_mb = reservation_rows.get(
-        "reserved_mem_mb",
-        pandas.Series(0, index=reservation_rows.index),
+    unknown_topology = _reservation_cpu_counts(reservation_rows, df_node.attrs)
+    memory = pandas.to_numeric(reservation_rows.get("reserved_mem_mb"), errors="coerce")
+    reservation_rows["memory"] = pandas.array(
+        pandas.Series(memory, index=reservation_rows.index), dtype="Int64"
     )
-    reservation_rows["reserved_mem_mb_effective"] = (
-        pandas.to_numeric(reserved_mem_mb, errors="coerce").fillna(0).astype(int)
-    )
-    reservation_rows.loc[whole_node, "reserved_mem_mb_effective"] = (
-        reservation_rows.loc[whole_node, "node_total_mem_mb"].fillna(0).astype(int)
-    )
-    needs_estimate = (
-        (reservation_rows["reserved_mem_mb_effective"] <= 0)
-        & (reservation_rows["reserved_cores_effective"] > 0)
-        & (reservation_rows["ncore_total"] > 0)
-    )
-    reservation_rows.loc[needs_estimate, "reserved_mem_mb_effective"] = (
-        (
-            reservation_rows.loc[needs_estimate, "node_total_mem_mb"]
-            * reservation_rows.loc[needs_estimate, "reserved_cores_effective"]
-            / reservation_rows.loc[needs_estimate, "ncore_total"]
+    if "whole_node" in reservation_rows:
+        whole = reservation_rows["whole_node"].fillna(False).astype(bool)
+        reservation_rows.loc[whole, "memory"] = (
+            reservation_rows.loc[whole, "hl:mem_total"]
+            .map(memory_text_to_mib)
+            .round()
+            .astype("Int64")
         )
-        .round()
-        .astype(int)
-    )
-    grouped = (
-        reservation_rows.groupby("node_name", as_index=False)[
-            ["reserved_cores_effective", "reserved_mem_mb_effective"]
-        ]
-        .sum()
-        .rename(
-            columns={
-                "reserved_cores_effective": "reservation_cores_new",
-                "reserved_mem_mb_effective": "reservation_mem_mb_new",
-            }
-        )
-    )
-    df = df.merge(grouped, how="left", on="node_name")
-    for col in ["reservation_cores_new", "reservation_mem_mb_new"]:
-        df[col] = pandas.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
+    by_node = reservation_rows.groupby("node_name")
+    cores = by_node["reserved_cores_effective"].sum()
+    memory_by_node = by_node["memory"].sum()
+    memory_by_node = memory_by_node.where(by_node["memory"].count() == by_node.size())
     df["reservation_cores"] = pandas.to_numeric(df["reservation_cores"], errors="coerce").fillna(
         0
-    ).astype(int) + df.pop("reservation_cores_new")
-    df["reservation_mem_mb"] = pandas.to_numeric(df["reservation_mem_mb"], errors="coerce").fillna(
-        0
-    ).astype(int) + df.pop("reservation_mem_mb_new")
+    ).astype(int) + df["node_name"].map(cores).fillna(0).astype(int)
+    df["reservation_mem_mb"] = pandas.to_numeric(df["reservation_mem_mb"], errors="coerce") + (
+        df["node_name"].map(memory_by_node).where(df["node_name"].isin(memory_by_node.index), 0)
+    )
     df["ncore_resv"] = (
         pandas.to_numeric(df["ncore_resv"], errors="coerce").fillna(0).astype(int)
         + df["reservation_cores"]
@@ -700,9 +672,7 @@ def apply_slurm_reservations(df_node, df_reservation):
     )
     available_mem_mb = df["hc:mem_req"].map(memory_text_to_mib)
     adjusted_mem_mb = (available_mem_mb - df["reservation_mem_mb"]).clip(lower=0)
-    df["hc:mem_req"] = adjusted_mem_mb.map(
-        lambda value: pandas.NA if pandas.isna(value) else f"{int(value)}M"
-    )
+    df["hc:mem_req"] = (adjusted_mem_mb // 1).astype("Int64").astype("string") + "M"
     if "hc:mem_req_known" in df.columns:
         df["hc:mem_req_known"] = (
             df["hc:mem_req_known"].fillna(False).astype(bool) & adjusted_mem_mb.notna()
@@ -755,9 +725,11 @@ def mark_unresolved_slurm_reservations(df_node, df_reservation=None):
     if "reservation_name" not in df_node.columns:
         return df_node
     df = df_node.copy()
-    has_reservation_flag = (df["reservation_name"].fillna("").astype(str).str.strip() != "") | df[
-        "slurm_state"
-    ].fillna("").astype(str).str.contains("RESERVED", regex=False)
+    names = df["reservation_name"].fillna("").astype(str).str.strip()
+    has_name = ~names.isin(["", "(null)", "N/A"])
+    has_reservation_flag = has_name | df["slurm_state"].fillna("").astype(str).str.contains(
+        "RESERVED", regex=False
+    )
     if not has_reservation_flag.any():
         return df
     accounted = (
@@ -771,7 +743,21 @@ def mark_unresolved_slurm_reservations(df_node, df_reservation=None):
         else pandas.Series(False, index=df.index)
     )
     unresolved = has_reservation_flag & ~accounted & ~accessible
+    if df_reservation is not None and has_name.any():
+        required = {
+            (node, name.strip())
+            for node, value in zip(df.loc[has_name, "node_name"], names[has_name], strict=True)
+            for name in value.split(",")
+        }
+        reservations = df_reservation.reindex(
+            columns=["reservation_name", "queue_name", "node_name"]
+        )
+        relevant = reservations["reservation_name"].isin({name for _, name in required})
+        targets = _expand_reservation_rows(df, reservations.loc[relevant])
+        covered = set(zip(targets["node_name"], targets["reservation_name"], strict=True))
+        unresolved |= df["node_name"].isin({node for node, _ in required - covered})
     if unresolved.any():
+        unresolved = df["node_name"].isin(df.loc[unresolved, "node_name"])
         df.loc[unresolved, "status"] = (
             df.loc[unresolved, "status"]
             .fillna("")
@@ -783,7 +769,9 @@ def mark_unresolved_slurm_reservations(df_node, df_reservation=None):
             )
         )
         df.loc[unresolved, "ncore_available"] = 0
-        df.loc[unresolved, "hc:mem_req"] = "0M"
+        df.loc[unresolved, "hc:mem_req"] = pandas.NA
+        if "hc:mem_req_known" in df.columns:
+            df.loc[unresolved, "hc:mem_req_known"] = False
     return df
 
 
@@ -822,6 +810,17 @@ def print_queued_job_summary(
 ):
     if rejected_rows(df_user):
         print(f"note: incomplete job data: {rejected_rows(df_user)} row(s) rejected")
+    if "task_count_estimated" in df_user and (
+        estimated := int(df_user["task_count_estimated"].sum())
+    ):
+        if scheduler == "slurm":
+            print(
+                f"note: {estimated} row(s) had truncated/irregular SLURM array IDs; task counts are estimated."
+            )
+        else:
+            print(
+                f"note: {estimated} AGE/UGE/SGE row(s) lack complete array-task metadata; slot counts may be underestimated."
+            )
     if scope == "group":
         return
     if scheduler == "slurm":
@@ -866,58 +865,22 @@ def print_queued_job_summary(
         )
         if unknown_states:
             print(f"note: unknown SLURM job state(s): {','.join(unknown_states)}")
-        num_estimated_rows = int(df_user["task_count_estimated"].sum())
-        if num_estimated_rows > 0:
-            txt = "note: {} row(s) had truncated/irregular SLURM array IDs; task counts are estimated."
-            print(txt.format(num_estimated_rows))
         print("")
         return
-    if df_user.shape[0] == 0:
-        print("No jobs found in AGE/UGE/SGE output.")
-        print("")
-        return
-    if "queue_name" in df_user.columns:
-        queue_names = df_user["queue_name"].fillna("")
-    else:
-        queue_names = pandas.Series("", index=df_user.index)
-    state_codes = pandas.Series(
-        [
-            _normalize_uge_job_state(state, queue)
-            for state, queue in zip(df_user["state"], queue_names, strict=True)
-        ],
-        index=df_user.index,
-    )
-    is_running = state_codes == "R"
-    is_qwaiting = state_codes == "Q"
-    is_error = state_codes == "F"
-    num_running = int(df_user.loc[is_running, "total_slots"].sum())
-    num_qwaiting = int(df_user.loc[is_qwaiting, "total_slots"].sum())
-    num_error = int(df_user.loc[is_error, "total_slots"].sum())
+    totals = aggregate_jobs(df_user, "uge")
     if not all_users:
-        print(
-            f"jobs  observed:R/Q/F={num_running}/{num_qwaiting}/{num_error}  (all-user status unavailable)"
-        )
-        print("")
-        return
-    if (current_user != "") and ("user" in df_user.columns):
-        is_self = df_user["user"].fillna("") == current_user
-        num_running_self = int(df_user.loc[is_running & is_self, "total_slots"].sum())
-        num_qwaiting_self = int(df_user.loc[is_qwaiting & is_self, "total_slots"].sum())
-        num_error_self = int(df_user.loc[is_error & is_self, "total_slots"].sum())
-        self_text = f"self:R/Q/F={num_running_self}/{num_qwaiting_self}/{num_error_self}"
-        all_text = f"all:R/Q/F={num_running}/{num_qwaiting}/{num_error}"
-        _print_scoped_job_totals(self_text, all_text, scope)
+        print(f"jobs  observed:{totals.format('uge')}  (all-user status unavailable)")
+    elif df_user.empty:
+        print("No jobs found in AGE/UGE/SGE output.")
+    elif current_user and "user" in df_user:
+        own = aggregate_jobs(df_user.loc[df_user["user"] == current_user], "uge")
+        _print_scoped_job_totals(f"self:{own.format('uge')}", f"all:{totals.format('uge')}", scope)
     else:
-        print(f"# of running AGE/UGE/SGE job slots: {num_running}")
-        print(f"# of queued AGE/UGE/SGE job slots: {num_qwaiting}")
-        print(f"# of AGE/UGE/SGE job slots in error: {num_error}")
-    if "task_count_estimated" in df_user.columns:
-        estimated_rows = int(df_user["task_count_estimated"].fillna(False).astype(bool).sum())
-        if estimated_rows:
-            print(
-                f"note: {estimated_rows} AGE/UGE/SGE row(s) lack complete array-task metadata; "
-                "slot counts may be underestimated."
-            )
+        print(f"# of running AGE/UGE/SGE job slots: {totals.running}")
+        print(f"# of queued AGE/UGE/SGE job slots: {totals.queued}")
+        print(f"# of AGE/UGE/SGE job slots in error: {totals.failed}")
+        if totals.other:
+            print(f"# of other-state AGE/UGE/SGE job slots: {totals.other}")
     print("")
 
 
@@ -1002,12 +965,9 @@ def _current_user_fairshare_account(df_job, df_share, current_user):
 def _pending_fairshare_rows(df_pending, df_share, df_ranked):
     if df_pending.empty:
         return [], 0
-    # Ranked rows are already ordered; the first association is the user's best.
-    rows_by_association: dict[tuple[Any, Any], dict[str, Any]] = {}
-    rows_by_user: dict[Any, dict[str, Any]] = {}
-    for row in df_ranked.to_dict("records"):
-        rows_by_association[(row["user"], row["account"])] = row
-        rows_by_user.setdefault(row["user"], row)
+    rows_by_association = {
+        (row["user"], row["account"]): row for row in df_ranked.to_dict("records")
+    }
     accounts_by_user: dict[Any, set[str]] = {}
     for user, account in zip(df_share["user"], df_share["account"], strict=True):
         if pandas.notna(account) and (account_text := str(account).strip()):
@@ -1018,18 +978,18 @@ def _pending_fairshare_rows(df_pending, df_share, df_ranked):
     seen = set()
     pairs = df_pending.reindex(columns=["user", "account"], fill_value="").drop_duplicates()
     for user, account in pairs.itertuples(index=False, name=None):
-        user = str(user or "").strip()
-        account = str(account or "").strip()
+        user = str(user).strip() if pandas.notna(user) else ""
+        account = str(account).strip() if pandas.notna(account) else ""
         if not user:
             continue
         if not account:
             accounts = accounts_by_user.get(user, set())
             account = next(iter(accounts)) if len(accounts) == 1 else ""
+        matched = rows_by_association.get((user, account)) if account else None
         key = (user, account)
         if key in seen:
             continue
         seen.add(key)
-        matched = rows_by_association.get(key) if account else rows_by_user.get(user)
         if matched is None:
             pending_missing += 1
         else:
@@ -1175,15 +1135,17 @@ def _index_slurm_rows_by_partition(frame):
 def _slurm_priority_gaps(user_pending, df_prio_queue):
     if df_prio_queue is None or df_prio_queue.shape[0] == 0:
         return None, None
-    top_priority = int(df_prio_queue["priority"].max())
-    top_fairshare = int(df_prio_queue["fairshare"].max())
-    df_user_prio = df_prio_queue.loc[df_prio_queue["job_id"].isin(user_pending["job_id"]), :]
-    if df_user_prio.shape[0] == 0:
+    is_user_job = df_prio_queue["job_id"].isin(user_pending["job_id"])
+    if not is_user_job.any():
         return None, None
-    return (
-        top_priority - int(df_user_prio["priority"].max()),
-        top_fairshare - int(df_user_prio["fairshare"].max()),
-    )
+
+    def gap(column):
+        values = df_prio_queue[column]
+        if values.isna().any():
+            return None
+        return int(values.max()) - int(values[is_user_job].max())
+
+    return gap("priority"), gap("fairshare")
 
 
 def _smallest_priority_blocked_request(user_pending):
@@ -1317,13 +1279,7 @@ def get_slurm_launch_heuristic_df(df_node, df_job, df_prio=None, current_user=""
         user_pending_by_partition = _index_slurm_rows_by_partition(user_pending)
     prio_by_partition = _index_slurm_rows_by_partition(df_prio)
     rows = []
-    queue_names = sorted(
-        [
-            q
-            for q in df_node["queue_name"].dropna().unique().tolist()
-            if not str(q).startswith("login")
-        ]
-    )
+    queue_names = sorted(_visible_slurm_partitions(df_node))
     queue_indices = df_node.groupby("queue_name", sort=False, observed=True).indices
     for queue_name in queue_names:
         df_queue = df_node.iloc[queue_indices[queue_name], :]
@@ -1373,11 +1329,8 @@ def get_slurm_launch_heuristic_df(df_node, df_job, df_prio=None, current_user=""
         blocked_time_limit = ""
         status = "resource_only"
         if current_user:
-            user_pending = user_pending_by_partition.get(
-                queue_name,
-                pandas.DataFrame(columns=df_job.columns if df_job is not None else []),
-            )
-            if user_pending.shape[0] > 0:
+            user_pending = user_pending_by_partition.get(queue_name)
+            if user_pending is not None:
                 df_prio_queue = prio_by_partition.get(queue_name)
                 priority_gap, fairshare_gap = _slurm_priority_gaps(
                     user_pending,
@@ -1486,9 +1439,8 @@ def _parsed_empty_but_input_unrecognized(frame):
 
 def _print_slurm_fairshare(args, df_user, current_user, timeout_seconds):
     show_rank = getattr(args, "show_fairshare_rank", True)
-    needs_group_discovery = (
-        getattr(args, "scope", "overview") in {"overview", "group"}
-        and not str(getattr(args, "group_id", "") or "").strip()
+    needs_group_discovery = getattr(args, "scope", "overview") in {"overview", "group"} and (
+        not str(getattr(args, "group_id", "") or "").strip() or getattr(args, "by_user", False)
     )
     if not show_rank and not needs_group_discovery:
         return None
@@ -1574,8 +1526,6 @@ def _get_slurm_df(args, timeout_seconds):
     )
     df_share = _print_slurm_fairshare(args, df_user, current_user, timeout_seconds)
     if getattr(args, "scope", "overview") in {"overview", "group"}:
-        from kfbatch.batch_scope import print_group_job_summary
-
         print_group_job_summary(
             df_user,
             scheduler="slurm",
@@ -1601,6 +1551,9 @@ def _get_slurm_df(args, timeout_seconds):
         print(
             'Use --slurm_node_command "scontrol show node -o" or provide --slurm_node_example_file.\n'
         )
+        return None, df_user
+    if df_node.duplicated(["queue_name", "node_name"]).any():
+        _print_degraded("Slurm node", "duplicate node/partition rows")
         return None, df_user
     return df_node, df_user
 
@@ -1684,6 +1637,10 @@ def _get_uge_df(args, timeout_seconds):
                 f"AGE/UGE/SGE resource snapshot {iteration + 1} "
                 "contained no parseable queue instances."
             )
+        if snapshot.duplicated(["queue_name", "node_name"]).any():
+            raise KFBatchCommandError(
+                f"AGE/UGE/SGE resource snapshot {iteration + 1} contained duplicate queue instances."
+            )
         if iteration > 0:
             df = _merge_qstat_iteration_min_availability(df, snapshot)
             continue
@@ -1701,8 +1658,9 @@ def _get_uge_df(args, timeout_seconds):
             scope=getattr(args, "scope", "overview"),
         )
         df_user.attrs["all_users"] = has_all_user_jobs
+        df_user.attrs["scope"] = "all" if has_all_user_jobs else "observed"
         if "parse_quality" in df_user.attrs:
-            df_user.attrs["parse_quality"]["scope"] = "all" if has_all_user_jobs else "observed"
+            df_user.attrs["parse_quality"]["scope"] = df_user.attrs["scope"]
     return df, df_user
 
 
@@ -1734,7 +1692,7 @@ def adjust_ram_unit(df, scheduler="slurm"):
             known = df[known_col].fillna(False).astype(bool) & values.notna()
         else:
             known = values.notna()
-            df[known_col] = known
+        df[known_col] = known
         df[col] = values.where(known, float("nan"))
         df[col + "_unit"] = pandas.Series(
             ["GiB" if value else "" for value in known],
@@ -1745,7 +1703,10 @@ def adjust_ram_unit(df, scheduler="slurm"):
 
 
 def _normalized_output_path(path):
-    return pathlib.Path(path).expanduser().resolve(strict=False)
+    try:
+        return pathlib.Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        raise KFBatchUsageError(f"Cannot resolve TSV output path {path}: {error}") from error
 
 
 def _atomic_write_tsv(df, output_path, label):
@@ -1785,6 +1746,19 @@ def _atomic_write_tsv(df, output_path, label):
         raise KFBatchCommandError(f"Failed to write {label}: {target}: {error}") from error
 
 
+def _require_distinct_output_paths(node_output_path, job_output_path):
+    nodes = _normalized_output_path(node_output_path)
+    jobs = _normalized_output_path(job_output_path)
+    try:
+        same_file = nodes == jobs or nodes.samefile(jobs)
+    except FileNotFoundError:
+        same_file = False
+    except OSError as error:
+        raise KFBatchCommandError(f"Cannot compare TSV output paths: {error}") from error
+    if same_file:
+        raise KFBatchUsageError("--out_jobs and --out_nodes must refer to different files.")
+
+
 def _resolve_output_paths(args):
     legacy_out = getattr(args, "out", "")
     explicit_node_out = getattr(args, "out_nodes", "")
@@ -1794,12 +1768,8 @@ def _resolve_output_paths(args):
         )
     node_output_path = explicit_node_out or legacy_out
     job_output_path = getattr(args, "out_jobs", "")
-    if (
-        node_output_path
-        and job_output_path
-        and _normalized_output_path(node_output_path) == _normalized_output_path(job_output_path)
-    ):
-        raise KFBatchUsageError("--out_jobs and --out_nodes must refer to different files.")
+    if node_output_path and job_output_path:
+        _require_distinct_output_paths(node_output_path, job_output_path)
     return node_output_path, job_output_path
 
 
@@ -1972,8 +1942,6 @@ def stat_main(args):
     else:
         df_qfree = _get_qfree_frame(args, timeout_seconds)
         if getattr(args, "scope", "overview") in {"overview", "group"}:
-            from kfbatch.batch_scope import print_group_job_summary
-
             print_group_job_summary(
                 df_user,
                 scheduler="uge",
@@ -1984,4 +1952,7 @@ def stat_main(args):
             )
         print_uge_compact_summary(df, df_qfree, args)
     if node_output_path:
+        # The first write can make two previously absent names resolve to one file.
+        if job_output_path:
+            _require_distinct_output_paths(node_output_path, job_output_path)
         _atomic_write_tsv(df, node_output_path, "node TSV")

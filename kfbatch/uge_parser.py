@@ -11,7 +11,7 @@ from kfbatch.memory import (
     grid_engine_memory_series_to_gib,
 )
 from kfbatch.parse_quality import attach_parse_quality
-from kfbatch.parse_utils import _numeric_task_token_count
+from kfbatch.parse_utils import _count_array_tasks
 
 QSTAT_COLUMNS = [
     "queue_name",
@@ -49,21 +49,7 @@ UGE_JOB_COLUMNS = [
 def _parse_uge_task_expression(task_expression):
     if task_expression == "":
         return 1, False
-    num_tasks = 0
-    estimated = False
-    for token in task_expression.split(","):
-        token = token.strip()
-        if token == "":
-            estimated = True
-            continue
-        token_count = _numeric_task_token_count(token)
-        if token_count is None:
-            estimated = True
-        else:
-            num_tasks += token_count
-    if num_tasks == 0:
-        return 1, True
-    return num_tasks, estimated
+    return _count_array_tasks(task_expression)
 
 
 def get_qstat_df(lines):
@@ -126,7 +112,7 @@ def get_qstat_df(lines):
         if len(items) < 5:
             continue
         core_counts = items[2].split("/")
-        if len(core_counts) != 3 or not all(value.isdigit() for value in core_counts):
+        if len(core_counts) != 3 or not all(value.isdecimal() for value in core_counts):
             continue
         queue_name, separator, node_name = items[0].partition("@")
         if separator == "":
@@ -174,11 +160,9 @@ def _merge_qstat_common_rows(df_base, df_new, common_index):
         base_mem = grid_engine_memory_series_to_gib(df_base.loc[common_index, mem_col])
         new_mem = grid_engine_memory_series_to_gib(df_new.loc[common_index, mem_col])
         known_col = mem_col + "_known"
-        base_known = (
-            df_base.loc[common_index, known_col].fillna(False).astype(bool)
-            if known_col in df_base.columns
-            else base_mem.notna()
-        )
+        if known_col not in df_base.columns:
+            df_base[known_col] = grid_engine_memory_series_to_gib(df_base[mem_col]).notna()
+        base_known = df_base.loc[common_index, known_col].fillna(False).astype(bool)
         new_known = (
             df_new.loc[common_index, known_col].fillna(False).astype(bool)
             if known_col in df_new.columns
@@ -235,7 +219,11 @@ def _merge_qstat_iteration_min_availability(df, df_i):
             df_base.loc[missing_from_new, "hc:mem_req_known"] = False
         previous = df_base.loc[missing_from_new, "status"].fillna("").astype(str)
         df_base.loc[missing_from_new, "status"] = previous.map(
-            lambda value: "|".join(token for token in [value, "missing_in_snapshot"] if token)
+            lambda value: (
+                value
+                if "missing_in_snapshot" in value.split("|")
+                else (value + "|missing_in_snapshot").lstrip("|")
+            )
         )
     if len(new_since_first) > 0:
         new_rows = df_new.loc[new_since_first].copy()
@@ -274,12 +262,14 @@ def _parse_uge_text_job_line(line, text_cache, parse_task_expression=_parse_uge_
     if tail_index < len(items) and (("@" in items[tail_index]) or items[tail_index].endswith(".q")):
         queue_name = items[tail_index].split("@", 1)[0]
         tail_index += 1
-    if tail_index < len(items) and not items[tail_index].isdigit():
+    if tail_index < len(items) and not items[tail_index].isdecimal():
         # AGE may print a non-empty job-class column between queue and slots.
         tail_index += 1
-    if tail_index >= len(items) or not items[tail_index].isdigit():
+    if tail_index >= len(items) or not items[tail_index].isdecimal():
         return None
     slots = int(items[tail_index])
+    if slots == 0:
+        return None
     tail_index += 1
     ja_task_id = items[tail_index] if tail_index < len(items) else ""
     num_tasks, task_count_estimated = parse_task_expression(ja_task_id)
@@ -321,36 +311,40 @@ def get_user_df(lines):
         row = _parse_uge_text_job_line(text, text_cache, parse_task_expression)
         if row is not None:
             rows.append(row)
-    if not rows:
-        frame = _empty_uge_job_df()
-    else:
-        frame = pandas.DataFrame.from_records(rows, columns=UGE_JOB_COLUMNS)
+    frame = pandas.DataFrame.from_records(rows, columns=UGE_JOB_COLUMNS)
     frame.attrs.update(
         {
             "input_nonempty": input_nonempty,
             "recognized_header": recognized_header,
-            "candidate_rows": candidate_rows,
-            "recognized_rows": len(rows),
         }
     )
     return attach_parse_quality(frame, candidate_rows=candidate_rows)
 
 
 def _iter_uge_json_jobs(data):
-    for section_value in data.values():
+    for section, section_value in data.items():
+        job_section = section in {"queue_info", "job_info"}
         if isinstance(section_value, dict):
             section_items = [section_value]
         elif isinstance(section_value, list):
             section_items = section_value
         else:
+            if job_section:
+                yield None
             continue
         for section_item in section_items:
             if not isinstance(section_item, dict):
+                if job_section:
+                    yield None
                 continue
-            for job_list in section_item.values():
-                if not isinstance(job_list, list):
-                    continue
-                yield from job_list
+            has_lists = any(isinstance(value, list) for value in section_item.values())
+            for key, job_list in section_item.items():
+                if isinstance(job_list, list):
+                    yield from job_list
+                elif job_section and (
+                    not has_lists or key in {"jobs", "job_list"} or key.endswith(" jobs")
+                ):
+                    yield None
 
 
 def _uge_json_missing_job_fields(job):
@@ -358,14 +352,14 @@ def _uge_json_missing_job_fields(job):
         return ("job",)
     missing = []
     job_id = str(job.get("JB_job_number", job.get("job_id", ""))).strip()
-    if not job_id.isdigit() or int(job_id) < 1:
+    if not job_id.isdecimal() or int(job_id) < 1:
         missing.append("job_id")
     for key, field in [("JB_owner", "user"), ("state", "state")]:
         value = job.get(key)
         if not isinstance(value, str) or not value.strip():
             missing.append(field)
     slots = str(job.get("slots", ""))
-    if not slots.isdigit() or int(slots) < 1:
+    if not slots.isdecimal() or int(slots) < 1:
         missing.append("slots")
     return tuple(missing)
 
@@ -431,12 +425,6 @@ def get_uge_json_job_df(lines):
         rows.append(_uge_json_validated_job_row(job, text_cache))
     if not recognized_schema:
         return None
-    if len(rows) == 0:
-        empty = _empty_uge_job_df()
-        empty.attrs["recognized_schema"] = True
-        return attach_parse_quality(
-            empty, candidate_rows=candidate_rows, missing_fields=tuple(sorted(missing_fields))
-        )
     frame = pandas.DataFrame.from_records(rows, columns=UGE_JOB_COLUMNS)
     frame.attrs["recognized_schema"] = True
     return attach_parse_quality(
@@ -502,8 +490,8 @@ def get_qfree_df(lines):
     lines = list(lines)
     group_name, group_users = _qfree_group_context(lines)
     rows_by_queue: dict[str, dict[str, Any]] = {}
-    queue_order = []
     mode = ""
+    slot_summary = {}
     ansi_escape = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
     for raw_line in lines:
         line = ansi_escape.sub("", str(raw_line)).strip()
@@ -519,18 +507,21 @@ def get_qfree_df(lines):
         if mode == "":
             continue
         items = re.split(r"\s+", line)
-        if (len(items) != 8) or (items[0] in ["QNAME", "-------------"]):
+        if not line or items[0] == "QNAME" or set(items[0]) == {"-"} or "QUOTA" in items:
+            continue
+        if len(items) == 7 and _optional_int(items[0]) is not None:
+            if mode == "slots":
+                slot_summary["group_slots_total"] = _optional_int(items[1])
             continue
         queue_name = items[0]
-        if re.match(r"^[A-Za-z0-9_.-]+$", queue_name) is None:
+        if len(items) != 8 or not re.fullmatch(r"[A-Za-z0-9_.-]+", queue_name):
+            if mode == "slots":
+                slot_summary.setdefault("group_slots_total", None)
             continue
         values = [_optional_int(value) for value in items[1:]]
-        if any(value is None for value in values[0:2] + values[3:7]):
-            continue
         if queue_name not in rows_by_queue:
             rows_by_queue[queue_name] = {col: None for col in columns}
             rows_by_queue[queue_name]["queue_name"] = queue_name
-            queue_order.append(queue_name)
         row = rows_by_queue[queue_name]
         if mode == "slots":
             (
@@ -552,8 +543,8 @@ def get_qfree_df(lines):
                 _standby_slots,
                 row["total_mem_gb"],
             ) = values
-    rows = [rows_by_queue[queue_name] for queue_name in queue_order]
-    frame = pandas.DataFrame(rows, columns=columns)
+    frame = pandas.DataFrame(rows_by_queue.values(), columns=columns)
     frame.attrs["group_name"] = group_name
     frame.attrs["group_users"] = group_users
+    frame.attrs.update(slot_summary)
     return frame

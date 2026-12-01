@@ -4,6 +4,7 @@ import shutil
 import sys
 
 from kfbatch import __version__
+from kfbatch.command import DEFAULT_COMMAND_TIMEOUT_SECONDS
 
 MAX_NITER = 100
 
@@ -214,7 +215,7 @@ def _build_parser(*, prog="kfbatch", add_help=True):
     parser.add_argument(
         "--command_timeout",
         metavar="SECONDS",
-        default=60.0,
+        default=DEFAULT_COMMAND_TIMEOUT_SECONDS,
         type=parse_nonnegative_float,
         help="default=%(default)s: Scheduler command timeout; 0 disables it (Grid Engine sampling still has a 300s budget).",
     )
@@ -304,12 +305,7 @@ def _build_root_parser():
 
 
 def _parse_command(argv):
-    if not argv:
-        return "batch", _build_parser().parse_args([])
-    if argv[0] in {"-h", "--help", "--version"}:
-        args = _build_root_parser().parse_args(argv)
-        return getattr(args, "command", None), args
-    if argv[0].startswith("-"):
+    if not argv or (argv[0].startswith("-") and argv[0] not in {"-h", "--help", "--version"}):
         return "batch", _build_parser().parse_args(argv)
     args = _build_root_parser().parse_args(argv)
     return args.command, args
