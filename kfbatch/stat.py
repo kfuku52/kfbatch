@@ -581,11 +581,11 @@ def _reservation_cpu_counts(reservation_rows, node_metadata):
         pandas.to_numeric(reservation_rows["reserved_cores"], errors="coerce").fillna(0)
         * factors.fillna(1)
     ).astype(int)
-    whole_node |= unknown
-    reservation_rows.loc[whole_node, "reserved_cores_effective"] = (
-        reservation_rows.loc[whole_node, "ncore_total"].fillna(0).astype(int)
+    unavailable_cpus = whole_node | unknown
+    reservation_rows.loc[unavailable_cpus, "reserved_cores_effective"] = (
+        reservation_rows.loc[unavailable_cpus, "ncore_total"].fillna(0).astype(int)
     )
-    return reservation_rows.loc[unknown, "node_name"].unique().tolist()
+    return whole_node, reservation_rows.loc[unknown, "node_name"].unique().tolist()
 
 
 def apply_slurm_reservations(df_node, df_reservation):
@@ -635,13 +635,12 @@ def apply_slurm_reservations(df_node, df_reservation):
         .copy()
     )
     reservation_rows = reservation_rows.merge(node_shape, how="left", on="node_name")
-    unknown_topology = _reservation_cpu_counts(reservation_rows, df_node.attrs)
+    whole, unknown_topology = _reservation_cpu_counts(reservation_rows, df_node.attrs)
     memory = pandas.to_numeric(reservation_rows.get("reserved_mem_mb"), errors="coerce")
     reservation_rows["memory"] = pandas.array(
         pandas.Series(memory, index=reservation_rows.index), dtype="Int64"
     )
-    if "whole_node" in reservation_rows:
-        whole = reservation_rows["whole_node"].fillna(False).astype(bool)
+    if whole.any():
         reservation_rows.loc[whole, "memory"] = (
             reservation_rows.loc[whole, "hl:mem_total"]
             .map(memory_text_to_mib)
