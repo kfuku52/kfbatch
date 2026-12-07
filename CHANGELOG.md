@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.23] - 2026-12-07
+
+- Dependabot dependency update (automated metadata).
+
 ## [0.4.22] - 2026-12-02
 
 ### Fixed
