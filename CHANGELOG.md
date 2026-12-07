@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.23] - 2026-12-07
+
+- Dependabot dependency update (automated metadata).
+
+## [0.4.22] - 2026-12-02
+
+### Fixed
+
+- Skip whole-node memory conversion when all Slurm reservations are partial.
+  This fixes a pandas 2.3 error while preserving per-node memory uncertainty.
+
+## [0.4.21] - 2026-12-02
+
+### Fixed
+
+- Keep unknown per-node RAM visible across partition aliases for partial Slurm
+  reservations. Preserve known CPU counts, explicit memory amounts, and node totals.
+- Rank pending Slurm associations only when the account is identifiable. Keep
+  missing priority factors distinct from zero and include compute partitions
+  whose names start with `login` in the compact table and launch ceilings.
+- Use the AGE/UGE `qfree` running-slot total for the group and label the
+  per-user breakdown as observed users. Group queued and failed slots show `?`.
+- Report skipped quota data rows, honor provider units, and reject ambiguous
+  numeric grace columns. Protect node and job TSVs from colliding output paths.
+- Preserve missing resource values, validate scheduler input and Slurm hostlists,
+  and handle Grid Engine JSON job envelopes. Consolidate job aggregation and
+  resource rendering. Exercise installed packages outside the checkout and
+  generate the release SBOM from an isolated wheel installation.
+
 ## [0.4.20] - 2026-11-16
 
 - Dependabot dependency update (automated metadata).

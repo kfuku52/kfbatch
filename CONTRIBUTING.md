@@ -125,7 +125,8 @@ Update `kfbatch.__version__` and `CHANGELOG.md` in the release commit. Push an
 annotated `vX.Y.Z` tag only after the `main` checks pass. The tag workflow verifies
 that the tag and package versions match and runs the full reusable validation
 workflow before publishing its already-built and installation-tested distributions,
-SHA-256 checksums, an SBOM, and build-provenance attestations to a GitHub release.
+SHA-256 checksums, an SBOM generated from an isolated wheel installation, and
+build-provenance attestations to a GitHub release.
 The distributions stay within the same workflow run and commit; tag artifacts are
 retained for one day. After they expire, rerun validation before retrying a release.
 Branches with a matching open PR use its merge-ref validation

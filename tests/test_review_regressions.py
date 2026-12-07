@@ -37,7 +37,7 @@ from kfbatch.quota import _collect_records, _matches_filesystem, parse_quota_lin
     ],
 )
 def test_bounded_decoder_preserves_scheduler_line_semantics(data):
-    expected = command_module._decode_scheduler_lines(data.splitlines())
+    expected = [command_module.decode_scheduler_output(line) for line in data.splitlines()]
     assert command_module._decode_bounded_lines(data, "synthetic") == expected
 
 
@@ -809,3 +809,138 @@ def test_uge_memory_only_qfree_does_not_imply_zero_running_jobs(capsys):
         stat.get_user_df([]), scheduler="uge", current_user="current_user", qfree_frame=qfree
     )
     assert "group[group_a]:R/Q/F=?/?/?" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_section", ["broken", {"jobs": {}}, [17]])
+def test_malformed_json_section_degrades_even_with_other_valid_jobs(monkeypatch, bad_section):
+    job = {"JB_job_number": 1, "JB_owner": "user_a", "state": "r", "slots": 1}
+    lines = [json.dumps({"queue_info": [{"jobs": [job]}], "job_info": bad_section})]
+    monkeypatch.setattr(stat, "get_command_stdout_lines", lambda **kwargs: lines)
+    fallback = stat.get_user_df([])
+    frame, complete = stat._get_uge_all_user_jobs(Namespace(uge_job_command="qstat"), fallback, 1)
+    assert not complete and frame is fallback
+
+
+def test_uge_unknown_states_and_partial_empty_output_are_visible(capsys):
+    jobs = stat.get_user_df(["1 0.5 job user_a z 12/01/2026 00:00:00 4"])
+    stat.print_queued_job_summary(jobs, current_user="user_a")
+    assert "all:R/Q/F=0/0/0 other=4" in capsys.readouterr().out
+    stat.print_queued_job_summary(jobs.iloc[:0], all_users=False)
+    assert "observed:R/Q/F=0/0/0  (all-user status unavailable)" in capsys.readouterr().out
+
+
+def test_uge_reports_estimated_counts_in_group_only_mode(capsys):
+    jobs = stat.get_user_df(["1 0.5 job user_a qw 12/01/2026 00:00:00 1 1-"])
+    stat.print_queued_job_summary(jobs, scope="group")
+    assert "counts may be underestimated" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("header", "details"),
+    [
+        ("NodeCnt=2 Nodes=node[01-02]", ["NodeName=node01 CoreIDs=0-1"]),
+        (
+            "NodeCnt=2 Nodes=node[01-02]",
+            ["NodeName=node01 CoreIDs=0-1,bad", "NodeName=node02 CoreIDs=2"],
+        ),
+    ],
+)
+def test_partial_reservation_details_suppress_ceilings(header, details, monkeypatch):
+    lines = [f"ReservationName=r State=ACTIVE PartitionName=main {header}", *details]
+    monkeypatch.setattr(stat, "get_command_stdout_lines", lambda **kwargs: lines)
+    args = _build_parser().parse_args(["--current_user", "current_user"])
+    result = stat._apply_slurm_reservation_state(
+        _node_frame(), stat.get_squeue_user_df([]), args, 1
+    )
+    assert result["ncore_available"].eq(0).all()
+    assert not result["hc:mem_req_known"].any()
+
+
+def test_named_reservation_must_match_even_when_another_is_accessible(monkeypatch):
+    nodes = _node_frame()
+    nodes["reservation_name"] = "hold_b"
+    lines = ["ReservationName=hold_a Nodes=node01 NodeCnt=1 Users=current_user State=ACTIVE"]
+    monkeypatch.setattr(stat, "get_command_stdout_lines", lambda **kwargs: lines)
+    args = _build_parser().parse_args(["--current_user", "current_user"])
+    result = stat._apply_slurm_reservation_state(nodes, stat.get_squeue_user_df([]), args, 1)
+    assert result["ncore_available"].eq(0).all()
+    assert result["status"].str.contains("reservation_unresolved").all()
+    assert not result["hc:mem_req_known"].any()
+
+
+def test_duplicate_uge_queue_instance_fails_before_totals(monkeypatch, capsys):
+    monkeypatch.setattr(
+        stat, "get_command_stdout_lines", lambda **kwargs: ["q@node01 B 0/0/4 0 arch"] * 2
+    )
+    args = _build_parser().parse_args(["--stat_command", "qstat -F"])
+    with pytest.raises(KFBatchCommandError, match="duplicate queue instances"):
+        stat.get_df(args)
+    assert "jobs " not in capsys.readouterr().out
+
+
+def test_partial_reservation_total_memory_cannot_be_split_between_nodes():
+    nodes = stat.get_scontrol_node_df(
+        [
+            f"NodeName=node0{i} Partitions=p{i},alias{i} CPUTot=16 CPUAlloc=0 "
+            "ThreadsPerCore=1 RealMemory=65536 AllocMem=0 State=IDLE"
+            for i in (1, 2, 3)
+        ],
+        {name: "UP" for i in (1, 2, 3) for name in (f"p{i}", f"alias{i}")},
+    )
+    reservations = stat.get_scontrol_reservation_df(
+        [
+            "ReservationName=multi Nodes=node[01-02] NodeCnt=2 TRES=mem=12G State=ACTIVE",
+            "NodeName=node01 CoreIDs=0-2",
+            "NodeName=node02 CoreIDs=4",
+            "ReservationName=single Nodes=node01 NodeCnt=1 TRES=mem=512 State=ACTIVE",
+            "NodeName=node01 CoreIDs=5",
+        ]
+    )
+    assert reservations["reserved_mem_mb"].isna().tolist() == [True, True, False]
+    assert reservations["reserved_mem_mb"].iloc[2] == 512
+    result = stat.apply_slurm_reservations(nodes, reservations)
+    affected = result["node_name"].isin(["node01", "node02"])
+    assert result.loc[affected, ["hc:mem_req", "reservation_mem_mb"]].isna().all().all()
+    assert not result.loc[affected, "hc:mem_req_known"].any()
+    assert result.loc[~affected, "hc:mem_req"].tolist() == ["65536M"] * 2
+    assert result["hl:mem_total"].tolist() == ["65536M"] * 6
+    launch = stat.get_slurm_launch_heuristic_df(result, None).set_index("queue_name")
+    assert launch.loc[["p1", "alias1", "p2", "alias2"], "recommended_cores"].tolist() == [
+        12,
+        12,
+        15,
+        15,
+    ]
+    assert launch.loc[["p1", "alias1", "p2", "alias2"], "recommended_mem_gib"].isna().all()
+    assert launch.at["p3", "recommended_mem_gib"] == 64
+
+
+@pytest.mark.parametrize(
+    ("peer", "expected"),
+    [
+        ("2|main|invalid|0|0|0|0|0", "gap=? fs=0"),
+        ("2|main|10|0|0", "gap=10 fs=?"),
+    ],
+)
+def test_sprio_gaps_preserve_independent_unknown_and_zero_values(peer, expected):
+    prio = stat.get_sprio_df(["1|main|0|0|0|0|0|0", peer])
+    priority, fairshare = stat._slurm_priority_gaps(pandas.DataFrame({"job_id": ["1"]}), prio)
+    row = {"status": "priority_blocked", "priority_gap": priority, "fairshare_gap": fairshare}
+    assert expected in stat._format_slurm_compact_launch_row(row)
+
+
+@pytest.mark.parametrize(("footer", "total"), [([], "?"), (["0 7 20 12 4 0 32"], "7")])
+def test_qfree_group_footer_and_truncated_queue(footer, total, capsys):
+    qfree = stat.get_qfree_df(
+        [
+            "SUMMARY OF RUNNING JOBS",
+            "q1 1 3 10 5 10 0 20",
+            "q2 0 4",
+            *footer,
+            "THE NUMBER OF RUNNING JOBS BY USER IN THE GROUP (group_a)",
+        ]
+    )
+    print_group_job_summary(
+        stat.get_user_df([]), scheduler="uge", current_user="user_a", qfree_frame=qfree
+    )
+    assert f"group[group_a]:R/Q/F={total}/?/?" in capsys.readouterr().out

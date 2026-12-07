@@ -11,12 +11,12 @@ from kfbatch import render
 
 @pytest.mark.parametrize("scheduler", ["slurm", "uge"])
 def test_compact_queues_preserve_order_and_attrs(capsys, scheduler):
-    queues = ["z", "a", "z", "login01", "a"]
+    queues = ["z", "a", "z", "login-long", "a", "login"]
     frame = pandas.DataFrame(
         {
             "queue_name": queues,
             "node_name": [f"node{i:02}" for i in range(len(queues))],
-            "status": ["", "d", "", "", ""],
+            "status": ["", "d", "", "", "", ""],
             "ncore_total": [8] * len(queues),
             "ncore_used": [2] * len(queues),
             "ncore_available": [6] * len(queues),
@@ -36,10 +36,10 @@ def test_compact_queues_preserve_order_and_attrs(capsys, scheduler):
     table = capsys.readouterr().out.split("\n\n", 1)[0].splitlines()[1:]
     cells = [re.split(r" {2,}", row.rstrip()) for row in table]
     if scheduler == "uge":
-        assert [row[0] for row in cells] == ["z", "a", "login01", "qfreeonly"]
+        assert [row[0] for row in cells] == ["z", "a", "login-long", "login", "qfreeonly"]
         assert cells[-1][1:5] == ["0/0/0", "0/0/0", "?/?", "-"]
     else:
-        assert [row[0] for row in cells] == ["z", "a"]
+        assert [row[0] for row in cells] == ["z", "a", "login-long"]
     assert cells[0][1:6] == [
         "2/0/2",
         "12/4/16",

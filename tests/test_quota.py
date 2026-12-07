@@ -106,3 +106,89 @@ def test_ambiguous_numeric_grace_fails_instead_of_shifting_counts(row):
             ],
             "posix",
         )
+
+
+def test_wrapper_byte_units_and_zero_limits_from_an_iterator():
+    records = parse_quota_lines(
+        iter(
+            [
+                "scope owner filesystem bytes_used bytes_soft bytes_hard files_soft files_hard",
+                "self user_a home 512B 0.0GiB 1 0k 2k",
+                "self user_a scratch 0B 0 64KiB 0.0 0",
+            ]
+        ),
+        "custom",
+    )
+    home, scratch = records
+    assert (home.bytes_used, home.bytes_soft, home.bytes_hard) == (512, None, 1024)
+    assert (home.files_soft, home.files_hard) == (None, 2000)
+    assert (scratch.bytes_used, scratch.bytes_soft, scratch.bytes_hard) == (0, None, 65536)
+    assert (scratch.files_soft, scratch.files_hard) == (None, None)
+
+
+def test_explicit_count_suffix_overrides_header_scale():
+    (row,) = parse_quota_lines(
+        [
+            "Disk quotas for user user_a:",
+            "Filesystem Gbytes quota limit grace kfiles quota limit grace",
+            "home 1 2 3 - 1.5M 2000 3M -",
+        ],
+        "lfsq",
+    )
+    assert (row.files_used, row.files_soft, row.files_hard) == (1500000, 2000000, 3000000)
+
+
+def test_unknown_identity_does_not_label_other_owners_as_self(monkeypatch, capsys):
+    monkeypatch.setattr("kfbatch.quota._effective_user", lambda _explicit: "")
+    with pytest.raises(KFBatchCommandError, match="--current-user"):
+        quota_main(_args(scope="self"))
+    quota_main(_args())
+    text = capsys.readouterr().out
+    assert "group_a" in text and "user_a" not in text
+
+
+def test_auto_provider_continues_after_ambiguous_grace(monkeypatch):
+    from kfbatch.command import CommandResult
+    from kfbatch.quota import _collect_records
+
+    malformed = [
+        "Disk quotas for user user_a:",
+        "Filesystem blocks quota limit grace files quota limit grace",
+        "home 1 2 3 4 5 6 7",
+    ]
+    valid = ["scope owner filesystem bytes_used", "self user_a home 512B"]
+    results = iter([CommandResult(0, malformed, ""), CommandResult(0, valid, "")])
+    monkeypatch.setattr("kfbatch.quota.shutil.which", lambda cmd: cmd)
+    monkeypatch.setattr("kfbatch.quota.get_command_result", lambda **kwargs: next(results))
+    (row,) = _collect_records(_args(quota_example_file=""))
+    assert row.provider == "posix" and row.bytes_used == 512
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [
+            "scope owner filesystem bytes_used",
+            "# comment",
+            "group group_a fs 1GiB",
+            "group group_a fs invalid",
+            "too short",
+        ],
+        [
+            "Disk quotas for grp group_a:",
+            "Filesystem blocks quota limit grace files quota limit grace",
+            "----------------",
+            "/missing/values",
+            "fs 1G 0 0 - 2 0 0 -",
+            "fs invalid 0 0 - 2 0 0 -",
+        ],
+    ],
+)
+def test_partial_quota_reports_valid_rows_and_skipped_count(tmp_path, capsys, rows):
+    fixture = tmp_path / "quota.txt"
+    fixture.write_text("\n".join(rows))
+    quota_main(_args(quota_example_file=str(fixture)))
+    output = capsys.readouterr()
+    assert "group_a" in output.out and "1.0GiB" in output.out
+    assert "skipped" not in output.out
+    assert "skipped 2 invalid quota data row" in output.err

@@ -30,10 +30,10 @@ def _numeric_task_token_count(token):
     start_text, range_separator, end_text = range_text.partition("-")
     if range_separator == "":
         return 1 if step_separator == "" and token.isdigit() else None
-    if not (start_text.isdigit() and end_text.isdigit()):
+    if not (start_text.isdecimal() and end_text.isdecimal()):
         return None
     if step_separator:
-        if not step_text.isdigit():
+        if not step_text.isdecimal():
             return None
         step = int(step_text)
     else:
@@ -54,3 +54,18 @@ def _safe_int(value, default=0):
         return int(value)
     except (ValueError, TypeError):
         return default
+
+
+def _count_array_tasks(expression):
+    num_tasks = 0
+    has_ambiguous_pattern = False
+    for token in expression.split(","):
+        token = token.strip()
+        token_count = _numeric_task_token_count(token)
+        if token_count is None:
+            has_ambiguous_pattern = True
+        else:
+            num_tasks += token_count
+    if num_tasks == 0:
+        return 1, True
+    return num_tasks, has_ambiguous_pattern

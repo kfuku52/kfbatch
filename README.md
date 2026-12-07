@@ -108,8 +108,8 @@ kfbatch batch --scope all
 
 For Slurm, group identity is an account association reported by `sshare`; jobs are
 selected by the account field from `squeue`. For AGE/UGE, `qfree` supplies the group
-name and member list. If those sources are unavailable, kfbatch labels the group
-view unavailable instead of guessing from currently visible jobs. For Slurm, an
+name and running slot total. The user columns identify users observed by
+`qfree`. If group identity is unavailable, kfbatch labels the group view unavailable. For Slurm, an
 administrator or remote-wrapper user can select a known account explicitly:
 
 ```bash
@@ -117,9 +117,9 @@ kfbatch batch --scope group --group-id account_a
 ```
 
 When a user has several Slurm account associations, each account is reported
-separately. For AGE/UGE, `--group-id` cannot replace missing `qfree` membership
-data; it must agree with the discovered group. With only a qfree running total,
-queued and failed group slots are shown as `?`.
+separately. For AGE/UGE, `--group-id` must agree with the group discovered by
+`qfree`. Queued and failed group slots are shown as `?`. With all-user `qstat`
+data, `--by-user` shows a slot breakdown for the users observed in `qfree`.
 
 Slurm totals count array tasks, whereas AGE/UGE totals count slots (slots per task
 multiplied by array-task count). These are current snapshots, not job history.
@@ -166,15 +166,15 @@ uses nonzero status to report exceeded limits. A custom site wrapper can
 emit a whitespace-, tab-, or pipe-separated table whose required columns are
 `scope owner filesystem bytes_used`; optional columns are `bytes_soft`,
 `bytes_hard`, `files_used`, `files_soft`, `files_hard`, and `grace`. Unitless space
-values are KiB; binary suffixes from KiB through PiB are supported. Despite the
-`bytes_*` column names, unitless wrapper values are also KiB, not bytes. See the
-[usage reference](docs/usage-reference.md) for missing values, filters, and safe
-offline examples.
+values are KiB. An explicit `B` denotes bytes, and binary suffixes run from KiB
+through PiB. The [usage reference](docs/usage-reference.md) covers missing values,
+filters, and offline examples.
 
 ## Output
 
 Slurm uses one row per partition and reports task totals as running, queued,
-terminal/error, and other/unknown states (`R/Q/X/O`):
+error/unsuccessful terminal, and other states (`R/Q/X/O`). The last bucket includes
+successfully completed jobs and unrecognized states.
 
 ```text
 jobs  self:R/Q/X/O=0/0/0/0  all:R/Q/X/O=4/2/0/0
@@ -189,12 +189,17 @@ legend: nodes=working/abnormal/total, cpu=available/used/total, ram=available/to
         launch=res=CPU/RAM-only ceiling
 ```
 
-`assoc_rank` ranks user/account associations, not unique people. If the current
-user has multiple associations and no queued job identifies one unambiguously,
-the output explicitly says that the highest-FairShare association was selected.
+`assoc_rank` ranks user/account associations. The overall rank uses the account
+when the user's visible jobs identify a single account. With several possible accounts it selects the highest FairShare
+and labels that choice. Pending ranks require an identified account or a unique
+association. `pending_missing_fairshare` counts distinct unresolved user/account
+entries. A pending rank from another account is labeled separately.
+In the compact table, unknown `sprio` values appear as `gap=?` (priority) or
+`fs=?` (FairShare). The compact table and launch ceilings omit the exact
+partition `login` and include compute partitions such as `login-long`.
 
-AGE/UGE/SGE uses the same compact layout with slot totals (`R/Q/F`) and adds
-`qfree` quota data when available:
+AGE/UGE/SGE shows slot totals (`R/Q/F`), appends `other=N` when slots have an
+unclassified state, and includes `qfree` quota data when available.
 
 ```text
 jobs  self:R/Q/F=0/0/0  all:R/Q/F=4/248/5
@@ -279,7 +284,8 @@ parse-quality metadata are not included in TSVs.
   array metadata, affected task counts are labeled as estimated.
 - With `--niter`, a queue instance missing from any snapshot is unavailable. Any
   abnormal state or unknown memory seen during the sampling window is retained.
-  A completely unparseable later snapshot is an error.
+  A snapshot with no parseable instances or with the same queue/node pair
+  listed twice is an error.
 - The AGE queue table is the union of `qstat` and `qfree` queues, so quota-only and
   resource-only queues remain visible.
 - Unknown Slurm partition metadata is abnormal, never implicitly `UP`.
@@ -292,6 +298,8 @@ parse-quality metadata are not included in TSVs.
   user, group, account, QOS, and partition restrictions. Unresolved or unavailable
   reservation metadata suppresses resource ceilings. Whole-node reservations use
   each node's capacity; partial reservations convert cores to Slurm CPU units.
+  Without a node-specific memory amount, a partial reservation leaves available
+  RAM and launch RAM unknown on that node and its partition aliases.
   Unknown topology suppresses partial-reservation ceilings. Normal empty responses
   and license/burst-buffer-only reservations do not remove CPU/RAM capacity.
 - Slurm `launch` is only a single-node CPU/RAM ceiling. It is not an immediate-start
@@ -311,8 +319,7 @@ All checked-in scheduler samples are small synthetic fixtures. Do not add live
 scheduler captures.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for environment setup, the offline smoke
-command, change-specific tests, and delivery checks. Agent guidance starts at
-[AGENTS.md](AGENTS.md). See also [SECURITY.md](SECURITY.md) and
+command, change-specific tests, and delivery checks. See also [SECURITY.md](SECURITY.md) and
 [CHANGELOG.md](CHANGELOG.md).
 
 ## License

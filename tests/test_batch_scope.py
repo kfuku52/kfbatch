@@ -58,7 +58,7 @@ def test_aggregate_uge_jobs_retains_state_precedence_over_queue_assignment(repet
         (
             "uge",
             ["r", "qw", "Eqw", ""],
-            "      absent:R/Q/F=0/0/0\n      user_a:R/Q/F=0/3/7\n      user_b:R/Q/F=4/0/0\n",
+            "      absent:R/Q/F=0/0/0\n      user_a:R/Q/F=0/3/7\n      user_b:R/Q/F=4/0/0 other=2\n",
         ),
     ],
 )
