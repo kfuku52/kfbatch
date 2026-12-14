@@ -1,7 +1,5 @@
 """Render helpers, independent of command execution."""
 
-import re
-
 import pandas
 
 from kfbatch.memory import (
@@ -13,31 +11,24 @@ def _slurm_time_to_minutes(value):
     txt = str(value).strip().upper()
     if txt in ["", "N/A", "UNLIMITED", "NOT_SET", "INFINITE"]:
         return float("inf")
-    match = re.fullmatch(
-        r"(?:(?P<days>[0-9]+)-)?(?:(?P<hours>[0-9]+):)?"
-        r"(?P<minutes>[0-9]+)(?::(?P<seconds>[0-9]+))?",
-        txt,
-    )
-    if match is None:
+    day_text, has_days, clock = txt.rpartition("-")
+    parts = clock.split(":")
+    if (has_days and not day_text.isdecimal()) or not all(part.isdecimal() for part in parts):
         return float("nan")
-    day_part = int(match.group("days") or 0)
-    hours = int(match.group("hours") or 0)
-    minutes = int(match.group("minutes"))
-    seconds = int(match.group("seconds") or 0)
-    has_days = match.group("days") is not None
-    has_hours = match.group("hours") is not None
-    has_seconds = match.group("seconds") is not None
-    if has_days and (not has_hours or not has_seconds or hours > 23):
+    if len(parts) > 3:
         return float("nan")
-    if has_hours and not has_seconds:
-        # Two-component values are minutes:seconds, not hours:minutes.
-        seconds = minutes
-        minutes = hours
-        hours = 0
-    if seconds > 59 or (has_hours and minutes > 59):
+    values = [int(part) for part in parts]
+    if has_days:
+        hours, minutes, seconds = (values + [0, 0])[:3]
+        if hours > 23:
+            return float("nan")
+    elif len(values) == 1:
+        return float(values[0])
+    else:
+        hours, minutes, seconds = ([0] + values)[-3:]
+    if seconds > 59 or ((has_days or len(values) == 3) and minutes > 59):
         return float("nan")
-    total_minutes = (day_part * 24 * 60) + (hours * 60) + minutes + (seconds / 60.0)
-    return float(total_minutes)
+    return int(day_text or 0) * 1440 + hours * 60 + minutes + seconds / 60
 
 
 def _format_slurm_compact_time_limit(time_limit):
@@ -153,10 +144,8 @@ def _format_slurm_compact_launch_row(row):
             )
         else:
             fields.append("min=?")
-        if pandas.notna(priority_gap):
-            fields.append(f"gap={int(priority_gap)}")
-        if pandas.notna(fairshare_gap):
-            fields.append(f"fs={int(fairshare_gap)}")
+        fields.append(f"gap={int(priority_gap)}" if pandas.notna(priority_gap) else "gap=?")
+        fields.append(f"fs={int(fairshare_gap)}" if pandas.notna(fairshare_gap) else "fs=?")
         return " ".join(fields)
     return resource_fields[0]
 
@@ -171,12 +160,50 @@ def _print_compact_table(rows, columns):
         print("  ".join([str(row[col]).ljust(widths[col]) for col in columns]))
 
 
+def _format_ram(available, total):
+    return "/".join(
+        "?" if pandas.isna(value) else str(floor_gib(value)) for value in (available, total)
+    )
+
+
+def _queue_resources(df_queue, args):
+    if df_queue.empty:
+        return {
+            "nodes": "0/0/0",
+            "cpu(a/u/t)": "0/0/0",
+            "ram(a/t)GiB": "?/?",
+            "topCPU": "-",
+            "topRAM": "-",
+        }
+    normal = df_queue.loc[df_queue["status"] == ""]
+    candidates = normal if args.exclude_abnormal_node else df_queue
+    top_cpu = _format_compact_top_nodes(candidates, "ncore_available", "hc:mem_req", args)
+    top_ram = _format_compact_top_nodes(candidates, "hc:mem_req", "ncore_available", args)
+    used = int(normal["ncore_used"].sum())
+    available = int(normal["ncore_available"].sum())
+    total = int(df_queue["ncore_total"].sum())
+    return {
+        "nodes": f"{len(normal)}/{len(df_queue) - len(normal)}/{len(df_queue)}",
+        "cpu(a/u/t)": f"{available}/{used}/{total}",
+        "ram(a/t)GiB": _format_ram(
+            normal["hc:mem_req"].sum(min_count=1, skipna=False),
+            df_queue["hl:mem_total"].sum(min_count=1, skipna=False),
+        ),
+        "topCPU": top_cpu,
+        "topRAM": "same" if top_cpu != "-" and top_cpu == top_ram else top_ram,
+    }
+
+
+def _visible_slurm_partitions(df):
+    return [name for name in df["queue_name"].dropna().unique() if name != "login"]
+
+
 def print_slurm_compact_summary(df, df_launch, args):
     # Resource-accounting metadata is unused in rendering. Retain it on the
     # caller's frame instead of repeatedly deep-copying it into temporary frames.
     df = df.copy(deep=False)
     df.attrs = {}
-    queue_names = [q for q in df["queue_name"].unique().tolist() if not str(q).startswith("login")]
+    queue_names = _visible_slurm_partitions(df)
     launch_rows = {}
     if (df_launch is not None) and (df_launch.shape[0] > 0):
         for i in df_launch.index:
@@ -185,49 +212,10 @@ def print_slurm_compact_summary(df, df_launch, args):
     queue_indices = df.groupby("queue_name", sort=False, observed=True).indices
     rows = []
     for queue_name in queue_names:
-        df_queue = df.take(queue_indices.get(queue_name, [])).reset_index(drop=True)
-        is_abnormal_status = df_queue["status"] != ""
-        num_abnormal_node = int(is_abnormal_status.sum())
-        num_node = int(df_queue.shape[0])
-        num_working_node = num_node - num_abnormal_node
-        ncore_total = int(df_queue.loc[:, "ncore_total"].sum())
-        ncore_used = int(df_queue.loc[~is_abnormal_status, "ncore_used"].sum())
-        ncore_available = int(df_queue.loc[~is_abnormal_status, "ncore_available"].sum())
-        mem_total = df_queue.loc[:, "hl:mem_total"].sum(min_count=1)
-        mem_available = df_queue.loc[~is_abnormal_status, "hc:mem_req"].sum(min_count=1)
-        if args.exclude_abnormal_node:
-            df_normal = df_queue.loc[~is_abnormal_status, :].copy()
-        else:
-            df_normal = df_queue.copy()
-        if df_normal.shape[0] > 0:
-            top_cpu = _format_compact_top_nodes(
-                df_normal,
-                "ncore_available",
-                "hc:mem_req",
-                args,
-            )
-            top_ram = _format_compact_top_nodes(
-                df_normal,
-                "hc:mem_req",
-                "ncore_available",
-                args,
-            )
-            if top_cpu == top_ram:
-                top_ram = "same"
-        else:
-            top_cpu = "-"
-            top_ram = "-"
         rows.append(
             {
                 "part": str(queue_name),
-                "nodes": f"{num_working_node}/{num_abnormal_node}/{num_node}",
-                "cpu(a/u/t)": f"{ncore_available}/{ncore_used}/{ncore_total}",
-                "ram(a/t)GiB": "{}/{}".format(
-                    "?" if pandas.isna(mem_available) else floor_gib(mem_available),
-                    "?" if pandas.isna(mem_total) else floor_gib(mem_total),
-                ),
-                "topCPU": top_cpu,
-                "topRAM": top_ram,
+                **_queue_resources(df.take(queue_indices.get(queue_name, [])), args),
                 "launch": _format_slurm_compact_launch_row(launch_rows.get(queue_name)),
             }
         )
@@ -256,57 +244,15 @@ def print_uge_compact_summary(df, df_qfree, args):
     qfree_rows = {}
     queue_names = df["queue_name"].dropna().astype(str).unique().tolist()
     if (df_qfree is not None) and (df_qfree.shape[0] > 0):
-        qfree_queue_names = df_qfree["queue_name"].dropna().astype(str).tolist()
-        queue_names.extend(queue for queue in qfree_queue_names if queue not in queue_names)
+        queue_names = list(
+            dict.fromkeys([*queue_names, *df_qfree["queue_name"].dropna().astype(str)])
+        )
         for i in df_qfree.index:
             qfree_rows[str(df_qfree.at[i, "queue_name"])] = df_qfree.loc[i, :].to_dict()
     queue_indices = df.groupby("queue_name", sort=False, observed=True).indices
     rows = []
     for queue_name in queue_names:
-        df_queue = df.take(queue_indices.get(queue_name, [])).reset_index(drop=True)
-        if df_queue.shape[0] > 0:
-            is_abnormal_status = df_queue["status"] != ""
-            num_abnormal_node = int(is_abnormal_status.sum())
-            num_node = int(df_queue.shape[0])
-            num_working_node = num_node - num_abnormal_node
-            ncore_total = int(df_queue.loc[:, "ncore_total"].sum())
-            ncore_used = int(df_queue.loc[~is_abnormal_status, "ncore_used"].sum())
-            ncore_available = int(df_queue.loc[~is_abnormal_status, "ncore_available"].sum())
-            mem_total = df_queue.loc[:, "hl:mem_total"].sum(min_count=1)
-            mem_available = df_queue.loc[~is_abnormal_status, "hc:mem_req"].sum(min_count=1)
-            if args.exclude_abnormal_node:
-                df_normal = df_queue.loc[~is_abnormal_status, :].copy()
-            else:
-                df_normal = df_queue.copy()
-            if df_normal.shape[0] > 0:
-                top_cpu = _format_compact_top_nodes(
-                    df_normal,
-                    "ncore_available",
-                    "hc:mem_req",
-                    args,
-                )
-                top_ram = _format_compact_top_nodes(
-                    df_normal,
-                    "hc:mem_req",
-                    "ncore_available",
-                    args,
-                )
-                if top_cpu == top_ram:
-                    top_ram = "same"
-            else:
-                top_cpu = "-"
-                top_ram = "-"
-        else:
-            num_working_node = 0
-            num_abnormal_node = 0
-            num_node = 0
-            ncore_available = 0
-            ncore_used = 0
-            ncore_total = 0
-            mem_available = float("nan")
-            mem_total = float("nan")
-            top_cpu = "-"
-            top_ram = "-"
+        resources = _queue_resources(df.take(queue_indices.get(queue_name, [])), args)
         qfree_row = qfree_rows.get(queue_name)
         if qfree_row is None:
             quota = "-"
@@ -325,8 +271,9 @@ def print_uge_compact_summary(df, df_qfree, args):
                 and (qfree_used_mem is not None)
                 and pandas.notna(qfree_used_mem)
             ):
-                mem_total = float(qfree_total_mem)
-                mem_available = max(mem_total - float(qfree_used_mem), 0.0)
+                resources["ram(a/t)GiB"] = _format_ram(
+                    max(qfree_total_mem - qfree_used_mem, 0), qfree_total_mem
+                )
             available_slots = _format_qfree_int(qfree_row.get("available_slots_2g"))
             standby_slots = qfree_row.get("standby_slots")
             if (
@@ -340,14 +287,7 @@ def print_uge_compact_summary(df, df_qfree, args):
         rows.append(
             {
                 "queue": queue_name,
-                "nodes": f"{num_working_node}/{num_abnormal_node}/{num_node}",
-                "cpu(a/u/t)": f"{ncore_available}/{ncore_used}/{ncore_total}",
-                "ram(a/t)GiB": "{}/{}".format(
-                    "?" if pandas.isna(mem_available) else floor_gib(mem_available),
-                    "?" if pandas.isna(mem_total) else floor_gib(mem_total),
-                ),
-                "topCPU": top_cpu,
-                "topRAM": top_ram,
+                **resources,
                 "quota(s/g/l)": quota,
                 "launch2G": launch_2g,
             }

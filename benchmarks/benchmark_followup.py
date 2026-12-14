@@ -79,7 +79,9 @@ def _nodes(count, queues):
         .iloc[:count]
         .copy()
     )
-    frame["queue_name"] = [f"part{(i + i // physical_count) % queues:04d}" for i in range(count)]
+    frame["queue_name"] = [
+        f"part{(i % physical_count + i // physical_count) % queues:04d}" for i in range(count)
+    ]
     frame["ncore_available"] = [(i % physical_count) % 57 for i in range(count)]
     frame["hc:mem_req"] = [f"{((i % physical_count) % 129) * 1024}M" for i in range(count)]
     assert not frame.duplicated(["queue_name", "node_name"]).any()

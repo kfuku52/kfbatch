@@ -9,7 +9,7 @@ from kfbatch.memory import (
     memory_text_to_mib,
 )
 from kfbatch.parse_quality import attach_parse_quality
-from kfbatch.parse_utils import _numeric_task_token_count, _safe_int
+from kfbatch.parse_utils import _count_array_tasks, _safe_int
 
 SLURM_NORMAL_NODE_STATES = {"IDLE", "MIXED", "ALLOCATED"}
 
@@ -99,24 +99,7 @@ def _extract_slurm_pending_reason(node_or_reason):
     return txt[1:-1].strip()
 
 
-def _count_slurm_array_task_expression(task_expression):
-    if task_expression == "":
-        return 1, True
-    num_tasks = 0
-    has_ambiguous_pattern = False
-    for token in task_expression.split(","):
-        token = token.strip()
-        if token == "":
-            has_ambiguous_pattern = True
-            continue
-        token_count = _numeric_task_token_count(token)
-        if token_count is None:
-            has_ambiguous_pattern = True
-        else:
-            num_tasks += token_count
-    if num_tasks == 0:
-        return 1, True
-    return num_tasks, has_ambiguous_pattern
+_count_slurm_array_task_expression = _count_array_tasks
 
 
 def estimate_slurm_task_count(job_id):
@@ -172,7 +155,7 @@ def _parse_squeue_row_items(items, rest_separator, text_cache):
             reuse(node_or_reason, node_or_reason),
             True,
         )
-    if len(items) >= 11:
+    if len(items) >= 11 and not (rest_separator == " " and items[7].startswith("(")):
         node_or_reason = rest_separator.join(items[10:]).strip()
         return (
             items[0],
@@ -220,7 +203,6 @@ def get_squeue_user_df(lines):
     input_nonempty = False
     recognized_header = False
     candidate_rows = 0
-    rejected_rows = 0
     for raw_line in lines:
         line = str(raw_line).rstrip("\r\n")
         if line.strip() == "":
@@ -233,7 +215,6 @@ def get_squeue_user_df(lines):
         items, rest_separator = _split_squeue_row(line)
         row = _parse_squeue_row_items(items, rest_separator, text_cache)
         if row is None:
-            rejected_rows += 1
             continue
         (
             job_id,
@@ -253,25 +234,22 @@ def get_squeue_user_df(lines):
         if (
             not str(job_id).strip()
             or not _looks_like_slurm_state_token(state)
-            or not str(num_nodes_txt).isdigit()
+            or not num_nodes_txt.isdecimal()
             or int(num_nodes_txt) < 1
         ):
-            rejected_rows += 1
             continue
         num_nodes = int(num_nodes_txt)
         if resource_fields_complete:
             if (
-                not str(req_cpus_txt).isdigit()
+                not req_cpus_txt.isdecimal()
                 or int(req_cpus_txt) < 1
                 or not valid_request_memory(req_mem)
             ):
-                rejected_rows += 1
                 continue
             req_cpus = int(req_cpus_txt)
         else:
             req_cpus = 0
         num_tasks, is_estimated = estimate_slurm_task_count(job_id)
-        total_slots = num_tasks
         table.append(
             (
                 job_id,
@@ -288,7 +266,7 @@ def get_squeue_user_df(lines):
                 node_or_reason,
                 _extract_slurm_pending_reason(node_or_reason),
                 resource_fields_complete,
-                total_slots,
+                num_tasks,
                 is_estimated,
             )
         )
@@ -297,9 +275,6 @@ def get_squeue_user_df(lines):
         {
             "input_nonempty": input_nonempty,
             "recognized_header": recognized_header,
-            "candidate_rows": candidate_rows,
-            "recognized_rows": len(table),
-            "rejected_rows": rejected_rows,
         }
     )
     missing = ("account",) if not frame.empty and frame["account"].eq("").any() else ()
@@ -336,10 +311,7 @@ def _parse_key_value_fields(line):
 
 def _strict_nonnegative_int(value):
     txt = str(value).strip()
-    if not txt.isdigit():
-        return None
-    number = int(txt)
-    return number if number >= 0 else None
+    return int(txt) if txt.isdecimal() else None
 
 
 def _partition_state_is_up(partition_state):
@@ -418,23 +390,17 @@ def get_sprio_df(lines):
             continue
         if line.upper().startswith("JOBID"):
             continue
-        items = [item.strip() for item in line.split("|")]
-        if len(items) != 8:
-            items = re.split(r"\s+", line)
-        if len(items) != 8:
-            continue
-        rows.append(
-            {
-                "job_id": items[0],
-                "partition": items[1],
-                "priority": _safe_int(items[2], default=0),
-                "site": _safe_int(items[3], default=0),
-                "age": _safe_int(items[4], default=0),
-                "fairshare": _safe_int(items[5], default=0),
-                "jobsize": _safe_int(items[6], default=0),
-                "partition_factor": _safe_int(items[7], default=0),
-            }
-        )
+        if "|" in line:
+            items = [item.strip() for item in line.split("|")]
+            if 2 <= len(items) < len(columns):
+                items.extend([""] * (len(columns) - len(items)))
+        else:
+            items = line.split()
+            if 2 <= len(items) < len(columns) and items[0][:1].isdigit():
+                # Collapsed whitespace loses the position of empty factor columns.
+                items = [*items[:2], *([""] * (len(columns) - 2))]
+        if len(items) == len(columns):
+            rows.append([*items[:2], *(_safe_int(item, default=None) for item in items[2:])])
     return pandas.DataFrame(rows, columns=columns)
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from itertools import repeat
 
@@ -14,6 +15,12 @@ class JobTotals:
     queued: int = 0
     failed: int = 0
     other: int = 0
+
+    def format(self, scheduler):
+        if scheduler == "slurm":
+            return f"R/Q/X/O={self.running}/{self.queued}/{self.failed}/{self.other}"
+        counts = f"R/Q/F={self.running}/{self.queued}/{self.failed}"
+        return f"{counts} other={self.other}" if self.other else counts
 
 
 def _job_bucket_getter(scheduler, row_count):
@@ -38,68 +45,44 @@ def _job_bucket_getter(scheduler, row_count):
     return classify
 
 
-def aggregate_jobs(frame, scheduler):
-    counts = {"running": 0, "queued": 0, "failed": 0, "other": 0}
-    if frame is None or frame.shape[0] == 0:
-        return JobTotals()
+def _job_contributions(frame, scheduler):
     states = frame.get("state", repeat("", len(frame)))
     queues = frame.get("queue_name", repeat("", len(frame)))
     slot_counts = frame.get("total_slots", repeat(0, len(frame)))
     classify = _job_bucket_getter(scheduler, len(frame))
     for state, queue, value in zip(states, queues, slot_counts, strict=True):
-        bucket = classify(state, queue)
         try:
             slots = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             slots = 0
-        counts[bucket] += max(slots, 0)
+        yield classify(state, queue), max(slots, 0)
+
+
+def aggregate_jobs(frame, scheduler):
+    counts: dict[str, int] = defaultdict(int)
+    if frame is not None:
+        for bucket, slots in _job_contributions(frame, scheduler):
+            counts[bucket] += slots
     return JobTotals(**counts)
 
 
 def _print_totals(label, totals, scheduler):
-    if scheduler == "slurm":
-        print(
-            f"jobs  {label}:R/Q/X/O={totals.running}/{totals.queued}/{totals.failed}/{totals.other}"
-        )
-    else:
-        print(f"jobs  {label}:R/Q/F={totals.running}/{totals.queued}/{totals.failed}")
+    print(f"jobs  {label}:{totals.format(scheduler)}")
 
 
 def _print_user_breakdown(frame, scheduler, users=None):
-    known_users = set(users or [])
-    totals_by_user: dict[str, dict[str, int]] = {}
-    if frame is not None and "user" in frame.columns:
-        # Retain first-seen user evaluation order without copying all job columns.
-        user_indices = frame.groupby(frame["user"].fillna("").astype(str), sort=False).indices
-        states = list(frame.get("state", repeat("", len(frame))))
-        queues = list(frame.get("queue_name", repeat("", len(frame))))
-        slot_counts = list(frame.get("total_slots", repeat(0, len(frame))))
-        classify = _job_bucket_getter(scheduler, len(frame))
-        for user, positions in user_indices.items():
-            if not user:
-                continue
-            counts = {"running": 0, "queued": 0, "failed": 0, "other": 0}
-            totals_by_user[user] = counts
-            for position in positions:
-                bucket = classify(states[position], queues[position])
-                try:
-                    slots = int(slot_counts[position])
-                except (TypeError, ValueError):
-                    slots = 0
-                counts[bucket] += max(slots, 0)
-        known_users.update(totals_by_user)
-    for user in sorted(user for user in known_users if user):
-        totals = JobTotals(**totals_by_user[user]) if user in totals_by_user else JobTotals()
-        if scheduler == "slurm":
-            print(
-                f"      {user}:R/Q/X/O="
-                f"{totals.running}/{totals.queued}/{totals.failed}/{totals.other}"
-            )
-        else:
-            print(f"      {user}:R/Q/F={totals.running}/{totals.queued}/{totals.failed}")
+    totals_by_user: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    if frame is not None and "user" in frame:
+        names = frame["user"].fillna("").astype(str)
+        for user, (bucket, slots) in zip(names, _job_contributions(frame, scheduler), strict=True):
+            if user:
+                totals_by_user[user][bucket] += slots
+    for user in sorted(set(users or ()) | totals_by_user.keys()):
+        if user:
+            print(f"      {user}:{JobTotals(**totals_by_user[user]).format(scheduler)}")
 
 
-def _slurm_groups(frame, share_frame, current_user, explicit_group):
+def _slurm_groups(share_frame, current_user, explicit_group):
     if explicit_group:
         members = []
         if share_frame is not None and share_frame.shape[0] > 0:
@@ -135,7 +118,7 @@ def _print_slurm_group_summary(
     explicit_group,
     by_user,
 ):
-    groups = _slurm_groups(frame, share_frame, current_user, explicit_group)
+    groups = _slurm_groups(share_frame, current_user, explicit_group)
     if not groups:
         print("jobs  group: unavailable (no Slurm account association was discovered)")
         return False
@@ -165,16 +148,18 @@ def _qfree_group_context(qfree_frame, explicit_group):
 def _print_uge_group_summary(frame, qfree_frame, explicit_group, by_user):
     group_name, members = _qfree_group_context(qfree_frame, explicit_group)
     has_all_users = bool(frame.attrs.get("all_users", False))
-    if group_name and members and has_all_users and "user" in frame.columns:
-        group_frame = frame.loc[frame["user"].fillna("").isin(members), :]
-        _print_totals(f"group[{group_name}]", aggregate_jobs(group_frame, "uge"), "uge")
-        if by_user:
-            _print_user_breakdown(group_frame, "uge", members)
-        return True
-    if group_name and qfree_frame is not None and qfree_frame.shape[0] > 0:
+    if group_name:
         slots = qfree_frame["group_slots"]
-        running = str(int(slots.sum())) if slots.notna().all() else "?"
+        running = qfree_frame.attrs.get("group_slots_total")
+        if "group_slots_total" not in qfree_frame.attrs:
+            running = int(slots.sum()) if len(slots) and slots.notna().all() else None
+        if running is None:
+            running = "?"
         print(f"jobs  group[{group_name}]:R/Q/F={running}/?/?  (qfree running total only)")
+        if by_user and members and has_all_users and "user" in frame.columns:
+            print("      Observed users in qfree (all-user qstat slots):")
+            group_frame = frame.loc[frame["user"].isin(members)]
+            _print_user_breakdown(group_frame, "uge", members)
         return True
     if not has_all_users:
         detail = "all-user qstat and qfree group data are unavailable"

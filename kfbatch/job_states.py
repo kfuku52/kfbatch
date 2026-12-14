@@ -2,6 +2,8 @@
 
 import re
 
+import pandas
+
 SLURM_RUNNING_STATES = {"R", "CG", "ST", "SO"}
 SLURM_PENDING_STATES = {"PD", "CF", "RD", "RF", "RH", "RQ"}
 SLURM_ERROR_STATES = {
@@ -59,13 +61,14 @@ def _normalize_slurm_job_state(state_raw):
 
 
 def _normalize_uge_job_state(state_raw, queue_name=""):
-    state = str(state_raw).strip()
-    state_lower = state.lower()
+    state_lower = str(state_raw).strip().lower() if not pandas.isna(state_raw) else ""
     if ("e" in state_lower) or ("d" in state_lower):
         return "F"
     if ("q" in state_lower) or (state_lower in {"h", "w"}):
         return "Q"
-    if (str(queue_name).strip() != "") or any(marker in state_lower for marker in ["r", "s", "t"]):
+    if (not pandas.isna(queue_name) and str(queue_name).strip()) or any(
+        marker in state_lower for marker in "rst"
+    ):
         return "R"
     return ""
 

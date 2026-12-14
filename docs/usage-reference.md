@@ -47,7 +47,8 @@ The effective local OS user supplies the default identity, not `USER`/`LOGNAME`.
 Use `--current_user` for remote/synthetic batch identities or `--current-user`
 for quota. These select report identities, not the credentials used to run tools.
 Quota identity and filesystem arguments filter returned records; they do not
-rewrite the underlying query to fetch another user's quota.
+rewrite the underlying query to fetch another user's quota. If the local user
+cannot be resolved, supply an explicit owner to display personal records.
 
 Commands are split into arguments and executed without a shell. Pipes,
 redirection, shell variable expansion, and `~` expansion inside command strings
@@ -78,17 +79,20 @@ in the [README](../README.md#disk-quota). Keep every row aligned with its header
 whitespace and tab separators collapse empty fields, so use `-` for missing
 optional values, or pipe separators to retain empty fields.
 
-Space values without suffixes are KiB, including in `bytes_*` columns. File counts
+A bare space value in normalized output is KiB, including in `bytes_*` columns.
+An explicit `B` means bytes. File counts
 are counts; suffixes k/M/G/T use powers of 1000. Standard tables use their declared
-space/file header scale (`Gbytes` uses 1024 cubed and `kfiles` uses 1000).
+space/file header scale for bare numbers (`Gbytes` uses 1024 cubed and `kfiles` uses 1000).
+An explicit unit on a value overrides its header scale.
 For standard quota tables with one numeric grace value and one empty grace
 field, preserve the original header/row alignment or explicitly write both grace
 fields (use `-` for an empty field). Without that information, the numeric columns
 are ambiguous and the report fails instead of guessing inode counts.
 Zero limits mean unlimited; unavailable or unlimited limits both display as `-`.
-Unknown used-space values cannot form a record. Invalid or misaligned rows may
-be skipped; a successful parse does not validate every input row. No matching
-records is an error, not a zero-usage report.
+Unknown used-space values cannot form a record. When a table contains both valid and invalid data rows, the command prints
+the matching records to stdout, reports the number of skipped rows on stderr,
+and exits successfully. An empty selection or an ambiguous numeric grace column
+in the selected table is an error.
 
 `--filesystem home` matches `home`, `/home`, and descendants of `/home/`, not
 names such as `home_user_a`. Other filters match the full filesystem name/path or
@@ -115,6 +119,8 @@ of the compact display. `--scope`, `--group-id`, and `--by-user` do not filter t
 Other node fields include `qtype`, `np_load`, and `arch`; Slurm also includes
 `slurm_state` and `reservation_name`. Reservation processing can add
 `reservation_cores`, `reservation_mem_mb` (MiB), and `reservation_accessible`.
+When partial-reservation RAM cannot be attributed to the node, its reserved and
+available memory cells are empty and its total memory is retained.
 `reservation_cores` uses Slurm CPU units, matching `ncore_resv`, including hardware
 threads when configured as CPUs. These describe reservation adjustments/access,
 not job requests. Grid Engine qfree quota/launch values are
@@ -139,5 +145,7 @@ permissions. Job output is written before node output, so a later failure can
 leave a new job file alongside an older node file. Normal completion cleans up
 temporary files; interrupted runs are not a transaction. `--out` and `--out_nodes`
 can be used together only with the same argument string. Node and job paths must
-resolve to different paths. See the [README](../README.md#tsv-output) for output
+identify different files. If two new names resolve to the same file after the job
+TSV is created, the command reports an error and retains the job TSV. See the
+[README](../README.md#tsv-output) for output
 path requirements.

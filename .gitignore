@@ -1,10 +1,10 @@
 .DS_Store
-data/.DS_Store
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
 build/
 dist/

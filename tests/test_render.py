@@ -54,3 +54,31 @@ def test_compact_summary_exact_layout(render, header, row_suffix, legend_suffix,
         )
     )
     assert capsys.readouterr().out == expected
+
+
+@pytest.mark.parametrize("render", [print_slurm_compact_summary, print_uge_compact_summary])
+def test_partial_queue_memory_is_unknown(render, capsys):
+    nodes = pandas.DataFrame(
+        {
+            "queue_name": ["q"] * 2,
+            "node_name": ["node01", "node02"],
+            "status": [""] * 2,
+            "ncore_available": [1, 1],
+            "ncore_used": [0, 0],
+            "ncore_total": [1, 1],
+            "hc:mem_req": [8, float("nan")],
+            "hl:mem_total": [16, float("nan")],
+        }
+    )
+    render(nodes, None, SimpleNamespace(exclude_abnormal_node=True))
+    assert "?/?" in capsys.readouterr().out.splitlines()[1]
+
+
+def test_quota_only_queue_without_node_columns(capsys):
+    print_uge_compact_summary(
+        pandas.DataFrame(columns=["queue_name"]),
+        pandas.DataFrame({"queue_name": ["main.q"], "self_slots": [3]}),
+        SimpleNamespace(exclude_abnormal_node=True),
+    )
+    row = capsys.readouterr().out.splitlines()[1]
+    assert "main.q" in row and "?/?" in row and "3/-/-" in row

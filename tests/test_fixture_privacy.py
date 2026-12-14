@@ -94,13 +94,14 @@ def test_live_capture_paths_are_not_checked_in():
     forbidden_dirs = {"capture", "captures", "data", "dump", "scheduler-data"}
     forbidden = []
     for path in REPO_ROOT.rglob("*"):
+        parts = path.relative_to(REPO_ROOT).parts
         if (
             not path.is_file()
-            or ".git" in path.parts
+            or ".git" in parts
             or FIXTURE_ROOT in path.parents
             or path.name == ".DS_Store"
         ):
             continue
-        if capture_name.fullmatch(path.name) or forbidden_dirs.intersection(path.parts):
+        if capture_name.fullmatch(path.name) or forbidden_dirs.intersection(parts):
             forbidden.append(path)
     assert not forbidden

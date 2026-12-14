@@ -82,9 +82,7 @@ def grid_engine_memory_text_to_mib(value):
 
 def memory_text_to_gib(value, default_unit="G"):
     mib = memory_text_to_mib(value, default_unit=default_unit)
-    if pandas.isna(mib):
-        return float("nan")
-    return float(mib) / 1024.0
+    return mib / 1024.0
 
 
 def memory_series_to_gib(series, default_unit="G"):
@@ -95,9 +93,7 @@ def memory_series_to_gib(series, default_unit="G"):
 
 def grid_engine_memory_text_to_gib(value):
     mib = grid_engine_memory_text_to_mib(value)
-    if pandas.isna(mib):
-        return float("nan")
-    return float(mib) / 1024.0
+    return mib / 1024.0
 
 
 def grid_engine_memory_series_to_gib(series):

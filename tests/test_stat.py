@@ -576,7 +576,7 @@ def test_unresolved_reservation_partition_suppresses_resource_ceiling():
     assert out["status"].tolist() == ["reservation_state=UNKNOWN", ""]
 
 
-def test_apply_slurm_reservations_subtracts_partial_reservations_and_estimated_memory():
+def test_apply_slurm_reservations_subtracts_partial_cores_and_marks_missing_memory_unknown():
     df_node = pandas.DataFrame(
         {
             "queue_name": ["epyc"],
@@ -595,15 +595,14 @@ def test_apply_slurm_reservations_subtracts_partial_reservations_and_estimated_m
             "node_name": ["node20"],
             "reservation_name": ["r1"],
             "reserved_cores": [6],
-            "reserved_mem_mb": [0],
         }
     )
     out = apply_slurm_reservations(df_node, df_reservation)
     assert int(out.at[0, "ncore_resv"]) == 6
     assert int(out.at[0, "ncore_available"]) == 26
     assert int(out.at[0, "reservation_cores"]) == 6
-    assert int(out.at[0, "reservation_mem_mb"]) == 6000
-    assert out.at[0, "hc:mem_req"] == "26000M"
+    assert pandas.isna(out.at[0, "reservation_mem_mb"])
+    assert pandas.isna(out.at[0, "hc:mem_req"])
 
 
 def test_apply_slurm_reservations_uses_explicit_reserved_memory_when_available():
@@ -822,7 +821,7 @@ def test_fairshare_pending_associations_deduplicate_jobs_and_count_missing_share
 
 
 @pytest.mark.parametrize("include_account", [False, True])
-def test_fairshare_missing_job_accounts_use_ranked_associations(include_account):
+def test_fairshare_missing_job_accounts_require_unique_association(include_account):
     shares = pandas.DataFrame(
         {
             "user": ["current_user", "other_user", "other_user", "other_user"],
@@ -834,9 +833,9 @@ def test_fairshare_missing_job_accounts_use_ranked_associations(include_account)
     if include_account:
         jobs["account"] = ""
     summary = get_slurm_fairshare_rank_summary(jobs, shares, "current_user")
-    assert summary["pending_total"] == 2
-    assert summary["pending_rank"] == 2
-    assert summary["pending_missing"] == 0
+    assert summary["pending_total"] == 1
+    assert summary["pending_rank"] == 1
+    assert summary["pending_missing"] == 1
 
 
 def test_uge_job_summary_uses_rows_with_nonsequential_indices(capsys):
@@ -897,7 +896,7 @@ def test_multi_partition_priority_blocked_job_keeps_resource_ceiling(job_count):
 def test_slurm_launch_groups_only_normal_nodes_in_each_visible_queue():
     nodes = pandas.DataFrame(
         {
-            "queue_name": ["short", "main", "main", "dead", "login01", "main"],
+            "queue_name": ["short", "main", "main", "dead", "login", "main"],
             "node_name": ["short01", "main01", "main02", "dead01", "login01", "bad"],
             "status": ["", "", "", "DOWN", "", "DOWN"],
             "ncore_available": [4, 8, 8, 64, 128, 128],
@@ -1636,3 +1635,67 @@ def test_slurm_launch_large_queue_orders_cpu_then_known_memory_then_name():
     assert out.at[0, "top_node_name"] == "node10"
     assert out.at[0, "recommended_cores"] == 8
     assert out.at[0, "recommended_mem_gib"] == 32.0
+
+
+@pytest.mark.parametrize(
+    ("value", "minutes"),
+    [
+        ("90:01", 90 + 1 / 60),
+        ("1-02", 1560),
+        ("1-02:30", 1590),
+        ("1-02:30:01", 1590 + 1 / 60),
+    ],
+)
+def test_slurm_time_forms(value, minutes):
+    assert stat_module._slurm_time_to_minutes(value) == minutes
+
+
+def test_hostlist_across_decimal_boundary_uses_first_host_width():
+    assert stat_module._expand_slurm_hostlist("node[9-11],node[009-010]") == [
+        "node9",
+        "node10",
+        "node11",
+        "node009",
+        "node010",
+    ]
+
+
+def test_memory_flags_follow_numeric_conversion():
+    rows = get_qstat_df(["q@node01 B 0/0/1 0 arch", "\thc:mem_req=bad", "\thl:mem_total=16G"])
+    result = adjust_ram_unit(rows, scheduler="uge").iloc[0]
+    assert pandas.isna(result["hc:mem_req"]) and not result["hc:mem_req_known"]
+    assert result["hc:mem_req_unit"] == ""
+    assert result["hl:mem_total_known"] and result["hl:mem_total_unit"] == "GiB"
+
+
+def test_ambiguous_fairshare_does_not_count_same_ranked_association_twice():
+    shares = pandas.DataFrame(
+        {
+            "user": ["current_user", "current_user"],
+            "account": ["a", "b"],
+            "fairshare": [0.8, 0.2],
+        }
+    )
+    jobs = pandas.DataFrame(
+        {"user": ["current_user"] * 2, "account": ["", "a"], "state": ["PD"] * 2}
+    )
+    result = get_slurm_fairshare_rank_summary(jobs, shares, "current_user")
+    assert (result["pending_rank"], result["pending_total"], result["pending_missing"]) == (1, 1, 1)
+
+
+def test_legacy_squeue_with_multiword_pending_reason():
+    result = get_squeue_user_df(
+        ["1 short job user_a PD 0:00 1 (ReqNodeNotAvail, Reserved for maintenance)"]
+    )
+    assert result["pending_reason"].tolist() == ["ReqNodeNotAvail, Reserved for maintenance"]
+    assert not result.at[0, "resource_fields_complete"]
+
+
+def test_existing_hardlinked_output_paths_are_rejected(tmp_path):
+    nodes = tmp_path / "nodes.tsv"
+    nodes.write_text("existing")
+    jobs = tmp_path / "jobs.tsv"
+    jobs.hardlink_to(nodes)
+    with pytest.raises(stat_module.KFBatchUsageError, match="different files"):
+        stat_module._resolve_output_paths(SimpleNamespace(out_jobs=jobs, out_nodes=nodes))
+    assert jobs.read_text() == "existing"

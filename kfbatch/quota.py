@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import argparse
-import math
 import os
 import re
 import shutil
+import sys
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from kfbatch.cli import parse_nonnegative_float
 from kfbatch.command import (
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
     get_command_result,
@@ -51,7 +51,7 @@ _SECTION_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _BYTE_FACTORS = {
-    "": 1024,
+    "B": 1,
     "K": 1024,
     "KI": 1024,
     "M": 1024**2,
@@ -78,7 +78,6 @@ _QUOTA_FILE_HEADER_FACTORS = {
     "mfiles": 1000**2,
     "gfiles": 1000**3,
 }
-_UNLIMITED = {"", "-", "none", "unlimited", "inf", "infinite", "0"}
 
 
 def add_quota_arguments(parser):
@@ -140,20 +139,10 @@ def add_quota_arguments(parser):
         "--command_timeout",
         dest="command_timeout",
         metavar="SECONDS",
-        type=_parse_nonnegative_float,
+        type=parse_nonnegative_float,
         default=DEFAULT_COMMAND_TIMEOUT_SECONDS,
         help="default=%(default)s: Quota command timeout; 0 disables it.",
     )
-
-
-def _parse_nonnegative_float(value):
-    try:
-        number = float(value)
-    except (TypeError, ValueError) as error:
-        raise argparse.ArgumentTypeError("Expected a finite non-negative number.") from error
-    if not math.isfinite(number) or number < 0:
-        raise argparse.ArgumentTypeError("Expected a finite non-negative number.")
-    return number
 
 
 def _clean_numeric_token(value):
@@ -162,27 +151,28 @@ def _clean_numeric_token(value):
 
 def _parse_bytes(value, *, unlimited_zero=False, default_factor=1024):
     text = _clean_numeric_token(value).replace(",", "")
-    if text.lower() in _UNLIMITED and (unlimited_zero or text != "0"):
-        return None
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([KMGTPE]i?|)[Bb]?", text, re.IGNORECASE)
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]i?)?(B)?", text, re.IGNORECASE)
     if match is None:
         return None
-    unit = match.group(2).upper()
-    factor = default_factor if unit == "" else _BYTE_FACTORS.get(unit)
-    if factor is None:
-        return None
-    return int(Decimal(match.group(1)) * factor)
+    unit = (match.group(2) or match.group(3) or "").upper()
+    amount = Decimal(match.group(1))
+    return (
+        None
+        if unlimited_zero and not amount
+        else int(amount * _BYTE_FACTORS.get(unit, default_factor))
+    )
 
 
 def _parse_count(value, *, unlimited_zero=False, default_factor=1):
     text = _clean_numeric_token(value).replace(",", "")
-    if text.lower() in _UNLIMITED and (unlimited_zero or text != "0"):
-        return None
     match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([kMGT]?)", text, re.IGNORECASE)
     if match is None:
         return None
-    factor = {"": 1, "k": 1000, "m": 1000**2, "g": 1000**3, "t": 1000**4}[match.group(2).lower()]
-    return int(Decimal(match.group(1)) * factor * default_factor)
+    factor = {"": default_factor, "k": 1000, "m": 1000**2, "g": 1000**3, "t": 1000**4}[
+        match.group(2).lower()
+    ]
+    amount = Decimal(match.group(1))
+    return None if unlimited_zero and not amount else int(amount * factor)
 
 
 def _quota_header_factors(line):
@@ -194,10 +184,6 @@ def _quota_header_factors(line):
     if space_factor is None or file_factor is None:
         return None
     return space_factor, file_factor
-
-
-def _scaled_count(value, factor, *, unlimited_zero=False):
-    return _parse_count(value, unlimited_zero=unlimited_zero, default_factor=factor)
 
 
 def _aligned_quota_values(line, header):
@@ -253,9 +239,9 @@ def _quota_grace(space, files):
 
 def _parse_standard_quota(lines, provider):
     records = []
+    skipped = 0
     section_scope = ""
     section_owner = ""
-    saw_header = False
     header_line = ""
     pending_filesystem = ""
     space_factor = 1024
@@ -265,37 +251,52 @@ def _parse_standard_quota(lines, provider):
         line = aligned_line.strip()
         match = _SECTION_RE.match(line)
         if match is not None:
+            skipped += bool(pending_filesystem)
             section_scope = "self" if match.group("kind").lower() in {"usr", "user"} else "group"
             section_owner = match.group("owner").rstrip(":")
-            saw_header = False
+            header_line = ""
             pending_filesystem = ""
             continue
-        if section_scope == "" or line == "":
+        if not section_scope or not line or line.startswith("#") or set(line) <= {"-", " ", "="}:
             continue
         header_factors = _quota_header_factors(line)
         if header_factors is not None:
+            skipped += bool(pending_filesystem)
+            pending_filesystem = ""
             space_factor, file_factor = header_factors
             header_line = aligned_line
-            saw_header = True
             continue
-        if not saw_header:
+        if not header_line or line.lower().startswith("total allocated "):
             continue
         items = re.split(r"\s+", line)
         if len(items) == 1 and ("/" in items[0] or ":" in items[0]):
+            skipped += bool(pending_filesystem)
             pending_filesystem = items[0]
             continue
         if pending_filesystem:
-            items.insert(0, pending_filesystem)
+            if (
+                len(items) >= 7
+                and _parse_bytes(items[0]) is None
+                and _parse_bytes(items[1]) is not None
+                and items[0] not in {"-", "?"}
+            ):
+                # Another filesystem row starts before the wrapped row's values.
+                skipped += 1
+            else:
+                items.insert(0, pending_filesystem)
             pending_filesystem = ""
         if len(items) < 7:
+            skipped += 1
             continue
         filesystem = items[0]
         values = _standard_quota_values(items[1:], line=aligned_line, header=header_line)
         if values is None:
+            skipped += 1
             continue
         bytes_used = _parse_bytes(values[0], default_factor=space_factor)
-        files_used = _scaled_count(values[4], file_factor)
+        files_used = _parse_count(values[4], default_factor=file_factor)
         if bytes_used is None:
+            skipped += 1
             continue
         records.append(
             QuotaRecord(
@@ -315,20 +316,20 @@ def _parse_standard_quota(lines, provider):
                     default_factor=space_factor,
                 ),
                 files_used=files_used,
-                files_soft=_scaled_count(
+                files_soft=_parse_count(
                     values[5],
-                    file_factor,
+                    default_factor=file_factor,
                     unlimited_zero=True,
                 ),
-                files_hard=_scaled_count(
+                files_hard=_parse_count(
                     values[6],
-                    file_factor,
+                    default_factor=file_factor,
                     unlimited_zero=True,
                 ),
                 grace=_quota_grace(values[3], values[7]),
             )
         )
-    return records
+    return records, skipped + bool(pending_filesystem)
 
 
 def _normalized_columns(line):
@@ -351,17 +352,22 @@ def _normalized_columns(line):
 
 def _parse_normalized_quota(lines, provider):
     records = []
+    skipped = 0
     columns: list[str] = []
+    header_line = ""
     separator = None
     for raw_line in lines:
         line = str(raw_line).strip()
-        if line == "" or line.startswith("#"):
+        if not line or line.startswith("#") or line == header_line:
             continue
         if not columns:
             separator, columns = _normalized_columns(line)
+            if columns:
+                header_line = line
             continue
         values = [value.strip() for value in line.split(separator)]
         if len(values) != len(columns):
+            skipped += 1
             continue
         row = dict(zip(columns, values, strict=True))
         scope = row["scope"].lower()
@@ -369,10 +375,12 @@ def _parse_normalized_quota(lines, provider):
             scope = "self"
         elif scope in {"grp", "project", "account"}:
             scope = "group"
-        if scope not in {"self", "group"}:
+        if scope not in {"self", "group"} or not row["owner"] or not row["filesystem"]:
+            skipped += 1
             continue
         bytes_used = _parse_bytes(row["bytes_used"])
         if bytes_used is None:
+            skipped += 1
             continue
         records.append(
             QuotaRecord(
@@ -389,15 +397,19 @@ def _parse_normalized_quota(lines, provider):
                 grace=row.get("grace", ""),
             )
         )
-    return records
+    return records, skipped
 
 
 def parse_quota_lines(lines, provider):
     """Parse standard ``quota``/``lfs quota`` or normalized wrapper output."""
 
-    records = _parse_standard_quota(lines, provider)
+    if iter(lines) is lines:
+        lines = list(lines)
+    records, skipped = _parse_standard_quota(lines, provider)
     if not records:
-        records = _parse_normalized_quota(lines, provider)
+        records, skipped = _parse_normalized_quota(lines, provider)
+    if records and skipped:
+        print(f"note: skipped {skipped} invalid quota data row(s).", file=sys.stderr)
     return records
 
 
@@ -453,6 +465,7 @@ def _collect_records(args):
             "--quota-command/--quota-example-file."
         )
     completed_providers = set()
+    parse_error = None
     for provider, command in candidates:
         result = get_command_result(
             command_str=command,
@@ -465,7 +478,11 @@ def _collect_records(args):
         if result is None:
             continue
         completed_providers.add(provider)
-        records = parse_quota_lines(result.stdout_lines, provider)
+        try:
+            records = parse_quota_lines(result.stdout_lines, provider)
+        except KFBatchCommandError as error:
+            parse_error = error
+            continue
         if records:
             if result.returncode:
                 print(
@@ -474,6 +491,8 @@ def _collect_records(args):
                 if result.stderr:
                     print(f"note: quota diagnostic: {result.stderr}")
             return records
+    if parse_error is not None:
+        raise parse_error
     if any(provider == "lfsq" for provider, _command in candidates):
         if "lfsq" in completed_providers:
             raise KFBatchCommandError(
@@ -498,12 +517,21 @@ def _matches_filesystem(record, requested):
 
 def _filter_records(records, args):
     current_user = _effective_user(args.current_user)
+    if (
+        not current_user
+        and args.scope != "group"
+        and any(record.scope == "self" for record in records)
+    ):
+        message = "Personal quota owner is unknown. Use --current-user to select an owner."
+        if args.scope == "self":
+            raise KFBatchCommandError(message)
+        print(f"note: {message}")
     selected = []
     for record in records:
         if not _matches_filesystem(record, args.filesystem):
             continue
         if record.scope == "self":
-            if args.scope == "group" or (current_user and record.owner != current_user):
+            if args.scope == "group" or not current_user or record.owner != current_user:
                 continue
         elif args.scope == "self":
             continue
