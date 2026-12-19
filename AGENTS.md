@@ -49,10 +49,10 @@ Use the matching skill in `.agents/skills/` for the work in scope.
 
 # Working in kfbatch
 
-- Start with the README's usage, output, and accuracy sections, then
-  [CONTRIBUTING.md](CONTRIBUTING.md) for setup and verification. Check the worktree
-  before edits. Commands run from the repository root in its activated development
-  environment; `pyproject.toml` is the tool/dependency configuration.
+- Use [CONTRIBUTING.md](CONTRIBUTING.md) for setup and verification, and the
+  README's usage, output and accuracy sections for the affected contract.
+  Run commands from the root in the activated environment. `pyproject.toml`
+  configures tools and dependencies.
 - Entry points: `kfbatch/cli.py` dispatches batch to `stat.py` and quota to
   `quota.py`; scheduler parsers and rendering are separated as described in
   CONTRIBUTING. `command.py` owns subprocess bounds and failure handling.
@@ -70,7 +70,5 @@ Use the matching skill in `.agents/skills/` for the work in scope.
 - Keep fixtures synthetic. Do not edit/commit live captures, private site settings,
   generated TSVs, coverage output, build artifacts, or local environments. There is
   no checked-in research dataset or separate analysis configuration to tune.
-- At completion report changed behavior/files, executed checks and results,
-  static-only checks, and environment-dependent omissions. Before publication use
-  `prepare-github-push`; follow the existing version/changelog scheme and report
-  the destination and commit. Do not create a release tag unless requested.
+- Follow the existing version and changelog scheme on publication. Keep live
+  scheduler observations separate from results on synthetic fixtures.
