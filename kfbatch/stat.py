@@ -1,3 +1,5 @@
+import gzip
+import io
 import math
 import os
 import pathlib
@@ -5,6 +7,8 @@ import re
 import shlex
 import tempfile
 import time
+import zlib
+from contextlib import nullcontext
 from functools import lru_cache
 from typing import Any
 
@@ -1723,20 +1727,25 @@ def _atomic_write_tsv(df, output_path, label):
     temporary_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
+            mode="wb",
             prefix=f".{target.name}.",
             suffix=".tmp",
             dir=target.parent,
             delete=False,
         ) as handle:
             temporary_path = pathlib.Path(handle.name)
-            df.to_csv(handle, sep="\t", index=False)
+            # Select the format from the requested name and keep the temp name out of gzip.
+            output = (
+                gzip.GzipFile(filename="", mode="wb", fileobj=handle, mtime=0)
+                if pathlib.Path(output_path).suffix == ".gz"
+                else nullcontext(handle)
+            )
+            with output as stream, io.TextIOWrapper(stream, encoding="utf-8", newline="") as text:
+                df.to_csv(text, sep="\t", index=False)
         if existing_mode is not None:
             os.chmod(temporary_path, existing_mode)
         os.replace(temporary_path, target)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, zlib.error) as error:
         if temporary_path is not None:
             try:
                 temporary_path.unlink(missing_ok=True)

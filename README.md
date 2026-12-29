@@ -259,17 +259,18 @@ kfbatch batch \
 
 ## TSV output
 
-Node and job tables have separate output paths:
+Use a final `.gz` suffix on either path for gzip compression. This example
+writes the node table as plain UTF-8 TSV and compresses the job table.
 
 ```bash
-kfbatch --out_nodes nodes.tsv --out_jobs jobs.tsv
+kfbatch --out_nodes nodes.tsv --out_jobs jobs.tsv.gz
 ```
 
-Each file is written atomically; the pair is not a transaction. Both paths must
-resolve to different files. `--out` remains a legacy alias of `--out_nodes`. If Slurm node discovery fails, the job TSV can still
-be written, the node TSV is not created or updated, and the command returns a
-non-zero status. Existing outputs are replaced on successful writes, not appended;
-parent directories must already exist. No files are saved unless output paths
+`--out` is a legacy alias for `--out_nodes` and accepts the same `.gz` suffix.
+The paths must resolve to different files. Each file is replaced atomically,
+independently of the other. If Slurm node discovery fails, the job TSV can still
+be written, the node TSV is left untouched, and the command returns a non-zero status.
+Parent directories must already exist. No files are saved unless output paths
 are supplied. Relative paths use the current working directory.
 
 See [TSV columns and units](docs/usage-reference.md#tsv-columns-and-units) before

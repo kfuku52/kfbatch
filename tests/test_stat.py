@@ -1,8 +1,10 @@
+import gzip
 import os
 import shlex
 import signal
 import sys
 import time
+import zlib
 from types import SimpleNamespace
 
 import pandas
@@ -1424,15 +1426,51 @@ def test_compact_top_nodes_lists_all_tied_nodes():
     assert text == ", ".join(f"node{index:02} 8c/32GiB" for index in range(12))
 
 
-def test_atomic_write_tsv_preserves_existing_permissions(tmp_path):
-    target = tmp_path / "nodes.tsv"
+@pytest.mark.parametrize("filename", ["nodes.tsv", "nodes.tsv.gz"])
+def test_atomic_write_tsv_preserves_existing_permissions(tmp_path, filename):
+    target = tmp_path / filename
     target.write_text("old\n", encoding="utf-8")
     target.chmod(0o640)
+    frame = pandas.DataFrame({"node": ["n1", "計算機"], "note": [None, "a\tb"]})
 
-    stat_module._atomic_write_tsv(pandas.DataFrame({"node": ["n1"]}), target, "node TSV")
+    stat_module._atomic_write_tsv(frame, target, "node TSV")
 
     assert target.stat().st_mode & 0o777 == 0o640
-    assert target.read_text(encoding="utf-8") == "node\nn1\n"
+    data = target.read_bytes()
+    if filename.endswith(".gz"):
+        data = gzip.decompress(data)
+    assert data == 'node\tnote\nn1\t\n計算機\t"a\tb"\n'.encode()
+
+
+def test_atomic_write_gzip_compression_error_leaves_no_files(tmp_path, monkeypatch):
+    def fail_write(self, data):
+        raise zlib.error("compression failed")
+
+    monkeypatch.setattr(gzip.GzipFile, "write", fail_write)
+    frame = pandas.DataFrame({"node": ["n1"]})
+    with pytest.raises(KFBatchCommandError, match="Failed to write node TSV: .*compression failed"):
+        stat_module._atomic_write_tsv(frame, tmp_path / "nodes.gz", "node TSV")
+
+    assert not list(tmp_path.iterdir())
+
+
+def test_atomic_write_gzip_replace_failure_keeps_only_original(tmp_path, monkeypatch):
+    target = tmp_path / "jobs.tsv.gz"
+    original = gzip.compress(b"job_id\n1\n")
+    target.write_bytes(original)
+
+    def fail_replace(source, destination):
+        assert destination == target.resolve()
+        assert source.parent == destination.parent
+        assert gzip.decompress(source.read_bytes()) == b"job_id\n2\n"
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(KFBatchCommandError, match="Failed to write job TSV: .*replace failed"):
+        stat_module._atomic_write_tsv(pandas.DataFrame({"job_id": [2]}), target, "job TSV")
+
+    assert target.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_print_uge_compact_summary_uses_qfree_queue_filter_and_quota(capsys):
@@ -1691,10 +1729,11 @@ def test_legacy_squeue_with_multiword_pending_reason():
     assert not result.at[0, "resource_fields_complete"]
 
 
-def test_existing_hardlinked_output_paths_are_rejected(tmp_path):
+@pytest.mark.parametrize("job_name", ["jobs.tsv", "jobs.tsv.gz"])
+def test_existing_hardlinked_output_paths_are_rejected(tmp_path, job_name):
     nodes = tmp_path / "nodes.tsv"
     nodes.write_text("existing")
-    jobs = tmp_path / "jobs.tsv"
+    jobs = tmp_path / job_name
     jobs.hardlink_to(nodes)
     with pytest.raises(stat_module.KFBatchUsageError, match="different files"):
         stat_module._resolve_output_paths(SimpleNamespace(out_jobs=jobs, out_nodes=nodes))

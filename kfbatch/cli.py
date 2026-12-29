@@ -198,19 +198,19 @@ def _build_parser(*, prog="kfbatch", add_help=True):
         "--out",
         metavar="PATH",
         default="",
-        help="default=%(default)s: Save the node/resource table (legacy alias).",
+        help="Legacy alias for --out_nodes (.gz for gzip).",
     )
     parser.add_argument(
         "--out_nodes",
         metavar="PATH",
         default="",
-        help="default=%(default)s: Save the parsed node/resource table.",
+        help="Save the node/resource TSV (.gz for gzip).",
     )
     parser.add_argument(
         "--out_jobs",
         metavar="PATH",
         default="",
-        help="default=%(default)s: Save the parsed job table.",
+        help="Save the job TSV (.gz for gzip).",
     )
     parser.add_argument(
         "--command_timeout",

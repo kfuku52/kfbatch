@@ -103,6 +103,10 @@ Linux quota command to retain valid over-limit output on exit status 1.
 
 ## TSV columns and units
 
+`--out_nodes` (alias `--out`) and `--out_jobs` each write UTF-8 TSV. A final
+`.gz` suffix enables gzip for that file only. For example, `nodes.tsv.gz` is
+compressed and `nodes.gz.tsv` is plain. Decompression restores the same TSV bytes.
+
 The TSVs contain headers, no DataFrame index, and no console summary/legend rows.
 The schemas differ between schedulers. They are parsed tables, not a serialization
 of the compact display. `--scope`, `--group-id`, and `--by-user` do not filter them.

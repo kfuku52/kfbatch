@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import pandas
+import pytest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLI_PATH = REPO_ROOT / "kfbatch" / "kfbatch"
@@ -36,8 +37,9 @@ def _run_cli(args, extra_env=None):
     )
 
 
-def test_slurm_cli_writes_valid_tsv(tmp_path):
-    out_file = tmp_path / "slurm.tsv"
+@pytest.mark.parametrize("filename", ["slurm.tsv", "slurm.tsv.gz"])
+def test_slurm_cli_writes_valid_tsv(tmp_path, filename):
+    out_file = tmp_path / filename
     out = _run_cli(
         [
             "--example_file",
@@ -59,6 +61,7 @@ def test_slurm_cli_writes_valid_tsv(tmp_path):
     assert "ram(a/t)GiB" in out.stdout
     assert "launch" in out.stdout
     assert out_file.exists()
+    assert out_file.stat().st_mode & 0o077 == 0
     df = pandas.read_csv(out_file, sep="\t")
     assert df.shape[0] > 0
     expected_cols = {"queue_name", "node_name", "ncore_available", "hc:mem_req", "hl:mem_total"}
@@ -193,9 +196,13 @@ def test_quota_subcommand_parses_shirokane_lfsq_units():
     assert "327,000/-/6,000,000" in out.stdout
 
 
-def test_cli_writes_separate_node_and_job_schemas(tmp_path):
-    node_file = tmp_path / "nodes.tsv"
-    job_file = tmp_path / "jobs.tsv"
+@pytest.mark.parametrize(
+    ("nodes", "jobs"),
+    [("nodes.tsv", "jobs.tsv"), ("nodes.tsv.gz", "jobs.tsv.gz"), ("nodes.gz.tsv", "jobs.gz")],
+)
+def test_cli_writes_separate_node_and_job_schemas(tmp_path, nodes, jobs):
+    node_file = tmp_path / nodes
+    job_file = tmp_path / jobs
     out = _run_cli(
         [
             "--example_file",

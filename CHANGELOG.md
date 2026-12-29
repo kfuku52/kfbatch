@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and releases use
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.26] - 2026-12-29
+
+### Added
+
+- Write gzip-compressed TSVs when the path for `--out_nodes`, `--out_jobs`, or
+  the legacy `--out` alias ends in `.gz`.
+
 ## [0.4.25] - 2026-12-26
 
 - Add a square project logo for software listings.
